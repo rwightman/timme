@@ -7,9 +7,9 @@ with loss components and outputs for logging.
 
 from .task import TrainingTask
 from ._helpers import resume_task_checkpoint, load_task_ema_checkpoint
-from .classification import ClassificationTask
+from .classification import ClassificationTask, MultiLabelClassificationTask, resolve_classification_loss
 from .distillation import DistillationTeacher, LogitDistillationTask, FeatureDistillationTask
-from .eval_task import ClassificationEvalTask, EvalTask, SSLEvalTask
+from .eval_task import ClassificationEvalTask, EvalTask, MultiLabelEvalTask, SSLEvalTask
 from .lejepa import LeJEPATask, SIGReg
 from .nepa import NEPATask
 from .token_distillation import TokenDistillationTeacher, TokenDistillationTask
@@ -19,8 +19,11 @@ __all__ = [
     'resume_task_checkpoint',
     'load_task_ema_checkpoint',
     'ClassificationTask',
+    'MultiLabelClassificationTask',
+    'resolve_classification_loss',
     'EvalTask',
     'ClassificationEvalTask',
+    'MultiLabelEvalTask',
     'SSLEvalTask',
     'DistillationTeacher',
     'LogitDistillationTask',

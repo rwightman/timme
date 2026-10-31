@@ -2,7 +2,7 @@
 """Classification training script using timme.engine infrastructure.
 
 A modern, modular training script for image classification with support for:
-- Classification with various loss functions
+- Single-label and multi-label classification with selectable losses and class weighting
 - Knowledge distillation (logit, feature, token)
 - Automatic mixed precision (AMP)
 - Distributed data parallel (DDP)
@@ -28,6 +28,10 @@ CLI usage::
         --distillation.kd_distill_type logit \\
         --data.path /path/to/imagenet
 
+    # Multi-label classification (dense multi-hot targets, BCE loss, mAP / F1 eval)
+    python -m timme.apps.train_cls --misc.task multilabel --model.num_classes 80 \\
+        --data.type hfds --data.path <dataset> --data.target_key labels --loss.loss asl
+
 Programmatic usage (for testing)::
 
     from timme.apps.train_cls import train_cls
@@ -52,17 +56,12 @@ import torch.nn as nn
 import yaml
 
 from timm import utils
-from timm.loss import (
-    BinaryCrossEntropy,
-    JsdCrossEntropy,
-    LabelSmoothingCrossEntropy,
-    SoftTargetCrossEntropy,
-)
 from timm.models import safe_model_name
 from timme.task import (
     ClassificationTask,
     FeatureDistillationTask,
     LogitDistillationTask,
+    MultiLabelClassificationTask,
     TokenDistillationTask,
     load_task_ema_checkpoint,
 )
@@ -74,6 +73,8 @@ from timme.engine import (
     is_primary,
     check_naflex_config,
     check_run_config,
+    check_task_config,
+    create_train_loss,
     create_train_model,
     create_train_loader,
     create_eval_loader,
@@ -90,6 +91,9 @@ from timme.engine import (
     resolve_ema_dtype,
     get_model_num_classes,
     get_naflex_patch_size,
+    is_multi_label,
+    resolve_eval_metric,
+    set_loader_epoch,
 )
 
 _logger = logging.getLogger('train_cls')
@@ -139,44 +143,6 @@ def parse_args() -> TrainConfig:
     return args.cfg
 
 
-def create_loss_fn(
-        cfg: TrainConfig,
-        mixup_active: bool,
-        num_aug_splits: int,
-        device: torch.device,
-) -> nn.Module:
-    """Create training loss function based on configuration."""
-    if cfg.loss.jsd_loss:
-        assert num_aug_splits > 1, 'JSD loss requires aug_splits > 1'
-        train_loss_fn = JsdCrossEntropy(
-            num_splits=num_aug_splits,
-            smoothing=cfg.mixup.smoothing,
-        )
-    elif mixup_active:
-        if cfg.loss.bce_loss:
-            train_loss_fn = BinaryCrossEntropy(
-                target_threshold=cfg.loss.bce_target_thresh,
-                sum_classes=cfg.loss.bce_sum,
-                pos_weight=cfg.loss.bce_pos_weight,
-            )
-        else:
-            train_loss_fn = SoftTargetCrossEntropy()
-    elif cfg.mixup.smoothing:
-        if cfg.loss.bce_loss:
-            train_loss_fn = BinaryCrossEntropy(
-                smoothing=cfg.mixup.smoothing,
-                target_threshold=cfg.loss.bce_target_thresh,
-                sum_classes=cfg.loss.bce_sum,
-                pos_weight=cfg.loss.bce_pos_weight,
-            )
-        else:
-            train_loss_fn = LabelSmoothingCrossEntropy(smoothing=cfg.mixup.smoothing)
-    else:
-        train_loss_fn = nn.CrossEntropyLoss()
-
-    return train_loss_fn.to(device=device)
-
-
 def create_task(
         model: nn.Module,
         cfg: TrainConfig,
@@ -219,6 +185,15 @@ def create_task(
             )
         else:
             raise ValueError(f"Unknown distillation type: {distill_type}")
+    elif is_multi_label(cfg):
+        task = MultiLabelClassificationTask(
+            model=model,
+            criterion=train_loss_fn,
+            threshold=cfg.misc.multilabel_threshold,
+            device=device_env.device,
+            dtype=device_env.model_dtype,
+            verbose=is_primary(device_env),
+        )
     else:
         # Standard classification
         task = ClassificationTask(
@@ -282,6 +257,7 @@ def train_cls(cfg: TrainConfig) -> Optional[float]:
     # Setup device and distributed training
     check_naflex_config(cfg)
     check_run_config(cfg)
+    check_task_config(cfg)
     device_env = setup_device(cfg.device, seed=cfg.misc.seed)
 
     if device_env.distributed:
@@ -324,12 +300,13 @@ def train_cls(cfg: TrainConfig) -> Optional[float]:
         model_patch_size=model_patch_size,
     )
 
-    # Determine mixup state
-    mixup_active = cfg.mixup.mixup > 0 or cfg.mixup.cutmix > 0 or cfg.mixup.cutmix_minmax is not None
-    num_aug_splits = cfg.augment.aug_splits if cfg.augment.aug_splits > 1 else 0
+    # A scheduled (variable batch size) loader scales the LR and loss vs its policy-average batch size
+    batch_size_reference = None
+    if cfg.loader.train_img_sizes is not None:
+        batch_size_reference = loader_train.batch_sampler.average_batch_size
 
-    # Create loss functions
-    train_loss_fn = create_loss_fn(cfg, mixup_active, num_aug_splits, device_env.device)
+    # Create loss function for the task and loss config (see timm.loss.create_classification_loss)
+    train_loss_fn = create_train_loss(cfg, num_classes, device=device_env.device)
 
     # Create training task
     task = create_task(model, cfg, train_loss_fn, device_env)
@@ -351,7 +328,7 @@ def train_cls(cfg: TrainConfig) -> Optional[float]:
         task.get_trainable_module(),
         cfg.optimizer,
         device_env,
-        batch_size=cfg.loader.batch_size,
+        batch_size=batch_size_reference or cfg.loader.batch_size,
         grad_accum_steps=cfg.model.grad_accum_steps,
     )
 
@@ -397,7 +374,7 @@ def train_cls(cfg: TrainConfig) -> Optional[float]:
     # Setup output directory and checkpoint saver
     output_dir = None
     saver = None
-    eval_metric = cfg.misc.eval_metric
+    eval_metric = resolve_eval_metric(cfg)
     decreasing_metric = eval_metric == 'loss'
 
     if is_primary(device_env):
@@ -454,11 +431,7 @@ def train_cls(cfg: TrainConfig) -> Optional[float]:
 
     try:
         for epoch in range(start_epoch, end_epoch):
-            # Set epoch for distributed sampler
-            if hasattr(loader_train.dataset, 'set_epoch'):
-                loader_train.dataset.set_epoch(epoch)
-            elif device_env.distributed and hasattr(loader_train.sampler, 'set_epoch'):
-                loader_train.sampler.set_epoch(epoch)
+            set_loader_epoch(loader_train, epoch)
 
             # Train one epoch
             train_metrics = train_one_epoch(
@@ -474,6 +447,7 @@ def train_cls(cfg: TrainConfig) -> Optional[float]:
                 output_dir=output_dir,
                 num_updates_total=num_epochs * updates_per_epoch,
                 naflex_mode=naflex_mode,
+                batch_size_reference=batch_size_reference,
             )
 
             # Distribute batch norm stats

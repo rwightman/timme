@@ -248,6 +248,69 @@ class ClassificationEvalTask(EvalTask):
         return torch.cat(self._predictions, dim=0), torch.cat(self._targets, dim=0)
 
 
+class MultiLabelEvalTask(EvalTask):
+    """Evaluation for multi-label classification: BCE loss, macro mAP, and micro / macro / sample F1.
+
+    Wraps timm's MultiLabelClassificationEvaluator. Predictions are kept on CPU and gathered across ranks once in
+    compute_metrics(), metrics are percentages (loss excepted).
+
+    Running metrics: loss
+    Final metrics: loss, map, micro_f1, macro_f1, sample_f1
+
+    Args:
+        trainable_module: The trainable module from TrainingTask (or EMA version)
+        threshold: Sigmoid probability threshold for the F1 metrics.
+    """
+
+    def __init__(
+            self,
+            trainable_module: nn.Module,
+            threshold: float = 0.5,
+    ):
+        from timm.task.evaluator import MultiLabelClassificationEvaluator
+
+        super().__init__(trainable_module)
+        param = next(trainable_module.parameters(), None)
+        self.evaluator = MultiLabelClassificationEvaluator(
+            device=param.device if param is not None else None,
+            threshold=threshold,
+        )
+
+    def reset(self) -> None:
+        """Reset accumulated predictions and loss."""
+        self.evaluator.reset()
+
+    def forward(
+            self,
+            input: torch.Tensor,
+            target: torch.Tensor,
+    ) -> Dict[str, torch.Tensor]:
+        """Forward pass, accumulating predictions for the epoch metrics.
+
+        Args:
+            input: Input tensor [B, C, H, W]
+            target: Dense targets [B, num_classes]
+
+        Returns:
+            Dictionary containing 'output' (logits) and the running 'loss'.
+        """
+        with torch.no_grad():
+            output = self.trainable_module(input)
+            if isinstance(output, (tuple, list)):
+                output = output[0]
+            self.evaluator.update(output, target)
+        result = {'output': output}
+        result.update({k: torch.tensor(v) for k, v in self.evaluator.summary().items()})
+        return result
+
+    def compute_metrics(self) -> Dict[str, float]:
+        """Compute final metrics over the full evaluation set, gathered across distributed ranks."""
+        distributed = torch.distributed.is_available() and torch.distributed.is_initialized()
+        metrics = dict(self.evaluator.compute(distributed=distributed))
+        metrics['eval_samples'] = float(self.evaluator.num_samples)
+        return metrics
+
+
 class SSLEvalTask(EvalTask):
     """Evaluation for SSL models with feature extraction and optional KNN.
 

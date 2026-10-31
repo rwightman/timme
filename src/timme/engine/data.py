@@ -14,6 +14,7 @@ from timme.data import (
     AugMixDataset,
     FastCollateMixup,
     Mixup,
+    MultiLabelTarget,
     MultiViewCollator,
     MultiViewTransform,
     create_dataset,
@@ -33,6 +34,7 @@ from .config import (
     TrainDataConfig,
 )
 from .device import DeviceEnv, is_primary
+from .loss import is_multi_label, resolve_smoothing
 
 
 def resolve_data_source(
@@ -89,6 +91,14 @@ except ImportError:
     HAS_NAFLEX = False
 
 
+def _target_kwargs(cfg: TrainConfig) -> Dict[str, Any]:
+    """Dataset target options, multi-label targets are converted to dense multi-hot float vectors."""
+    target_transform = None
+    if is_multi_label(cfg):
+        target_transform = MultiLabelTarget(cfg.model.num_classes, dense=cfg.data.target_format == 'multihot')
+    return dict(target_format=cfg.data.target_format, target_transform=target_transform)
+
+
 def create_train_dataset(
         cfg: TrainConfig,
         data_config: Dict[str, Any],
@@ -126,6 +136,7 @@ def create_train_dataset(
         target_key=cfg.data.target_key,
         num_samples=num_samples,
         trust_remote_code=cfg.data.trust_remote_code,
+        **_target_kwargs(cfg),
     )
 
     return dataset
@@ -190,6 +201,7 @@ def create_eval_dataset(
         target_key=cfg.data.target_key,
         num_samples=num_samples,
         trust_remote_code=cfg.data.trust_remote_code,
+        **_target_kwargs(cfg),
     )
 
     return dataset
@@ -210,6 +222,19 @@ def check_naflex_config(cfg: TrainConfig) -> None:
         raise ValueError('naflex_loader requires the prefetcher, prefetcher=False is not supported.')
     if cfg.device.channels_last:
         raise ValueError('channels_last does not apply to naflex_loader patch sequences.')
+
+
+def set_loader_epoch(loader: Any, epoch: int) -> None:
+    """Set the epoch on a train loader's dataset and sampler, for shuffling and per-epoch schedules.
+
+    A batch sampler with a schedule (scheduled / progressive resolution) takes precedence over the sampler.
+    """
+    if hasattr(loader.dataset, 'set_epoch'):
+        loader.dataset.set_epoch(epoch)
+    if hasattr(loader.batch_sampler, 'set_epoch'):
+        loader.batch_sampler.set_epoch(epoch)
+    elif hasattr(loader.sampler, 'set_epoch'):
+        loader.sampler.set_epoch(epoch)
 
 
 def create_train_loader(
@@ -307,13 +332,16 @@ def create_train_loader(
             prob=cfg.mixup.mixup_prob,
             switch_prob=cfg.mixup.mixup_switch_prob,
             mode=cfg.mixup.mixup_mode,
-            label_smoothing=cfg.mixup.smoothing,
+            label_smoothing=resolve_smoothing(cfg),
             num_classes=num_classes,
+            multi_label=is_multi_label(cfg),
         )
 
     naflex_mode = False
+    scheduled_size = cfg.loader.train_img_sizes is not None
 
     if cfg.naflex.naflex_loader:
+        assert not scheduled_size, 'loader.train_img_sizes is not supported with the NaFlex loader'
         assert HAS_NAFLEX, 'NaFlex loader not available'
         if is_primary(device_env):
             _logger.info('Using NaFlex loader')
@@ -373,14 +401,31 @@ def create_train_loader(
         if num_aug_splits > 1:
             dataset_train = AugMixDataset(dataset_train, num_splits=num_aug_splits)
 
+        progressive = cfg.loader.train_size_schedule == 'progressive'
         loader = create_loader(
             dataset_train,
             input_size=data_config['input_size'],
+            input_size_choices=cfg.loader.train_img_sizes,
+            batch_size_choices=cfg.loader.train_batch_sizes,
+            batch_choice_weights=cfg.loader.train_size_probs,
+            batch_choice_seed=cfg.misc.seed,
+            batch_choice_schedule=cfg.loader.train_size_schedule,
+            batch_schedule_epochs=cfg.scheduler.epochs if progressive else None,
+            batch_schedule_spread=cfg.loader.train_size_schedule_spread,
+            batch_schedule_random_mix=cfg.loader.train_size_random_mix,
+            num_batches=cfg.loader.train_batches_per_epoch,
             collate_fn=collate_fn,
             use_multi_epochs_loader=cfg.loader.use_multi_epochs_loader,
             **common_loader_kwargs,
             **train_loader_kwargs,
         )
+        if scheduled_size and is_primary(device_env):
+            sampler = loader.batch_sampler
+            _logger.info(
+                f'Using scheduled training resolutions {cfg.loader.train_img_sizes} with batch sizes '
+                f'{sampler.batch_sizes}, {len(sampler)} batches/epoch at policy-average batch size '
+                f'{sampler.average_batch_size:.2f}.'
+            )
 
     return loader, mixup_fn, naflex_mode
 

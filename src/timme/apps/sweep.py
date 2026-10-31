@@ -441,6 +441,9 @@ def plan_sweep(
             raise SweepError(f'A WSD sweep sets scheduler.sched=wsd, the base config has sched={sched}.')
         if get_config_value(base_config, 'model.no_resume_opt'):
             raise SweepError('WSD cooldowns must restore optimizer state, remove model.no_resume_opt.')
+        if get_config_value(base_config, 'loader.train_size_schedule') == 'progressive':
+            raise SweepError('WSD branches change scheduler.epochs, which also drives the progressive resolution '
+                             'schedule. Use a constant loader.train_size_schedule.')
 
     method = sweep_cfg.get('method', 'grid')
     if method == 'grid':

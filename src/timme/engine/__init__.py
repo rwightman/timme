@@ -84,6 +84,17 @@ from .data import (
     create_train_dataset,
     create_train_loader,
     get_num_classes_from_dataset,
+    set_loader_epoch,
+)
+
+# Task and loss resolution
+from .loss import (
+    check_task_config,
+    create_loss_kwargs,
+    create_train_loss,
+    is_multi_label,
+    resolve_eval_metric,
+    resolve_smoothing,
 )
 
 # Optimizer and scheduler
@@ -153,6 +164,14 @@ __all__ = [
     'create_eval_loader',
     'create_multiview_eval_loader',
     'get_num_classes_from_dataset',
+    'set_loader_epoch',
+    # Task / loss
+    'check_task_config',
+    'create_loss_kwargs',
+    'create_train_loss',
+    'is_multi_label',
+    'resolve_eval_metric',
+    'resolve_smoothing',
     # Optimizer
     'create_train_optimizer',
     'create_train_scheduler',

@@ -98,6 +98,7 @@ class TrainDataConfig:
     input_img_mode: Optional[str] = None
     input_key: Optional[str] = None
     target_key: Optional[str] = None
+    target_format: Optional[str] = None  # multi-label target format: 'indices' (default) or dense 'multihot'
     trust_remote_code: bool = False
 
 
@@ -133,6 +134,15 @@ class LoaderConfig:
     prefetcher: bool = True
     use_multi_epochs_loader: bool = False
     worker_seeding: str = 'all'
+    # Scheduled (per-batch) training resolution, non-NaFlex loaders only
+    train_img_sizes: Optional[Tuple[int, ...]] = None  # square image size choices per batch
+    train_batch_sizes: Optional[Tuple[int, ...]] = None  # batch size per size choice (default: batch_size)
+    train_size_probs: Optional[Tuple[float, ...]] = None  # base sampling weights per size choice (default: uniform)
+    train_size_schedule: str = 'constant'  # 'constant' or 'progressive' (first size -> last over the epochs)
+    train_size_schedule_spread: float = 0.65  # progressive spread in size-choice index units
+    train_size_random_mix: float = 0.1  # fraction of uniform random choices mixed into a progressive schedule
+    train_batches_per_epoch: Optional[int] = None  # fixed loader batches per epoch (default: inferred)
+    variable_batch_loss_scale: str = 'none'  # 'none', 'sqrt', 'linear' loss scale vs the average batch size
 
 
 @dataclass
@@ -171,7 +181,7 @@ class MixupConfig:
     mixup_switch_prob: float = 0.5
     mixup_mode: str = 'batch'
     mixup_off_epoch: int = 0
-    smoothing: float = 0.1
+    smoothing: Optional[float] = None  # None = 0.1 for classification, 0 for multilabel
 
 
 @dataclass
@@ -192,6 +202,8 @@ class OptimizerConfig:
     layer_decay: Optional[float] = None
     layer_decay_min_scale: float = 0.0
     layer_decay_no_opt_scale: Optional[float] = None
+    opt_foreach: Optional[bool] = None  # None = optimizer default
+    # extra optimizer args, e.g. {'clipping_threshold': 1.0} for adamw / nadamw update clipping
     opt_kwargs: Dict[str, Any] = field(default_factory=dict)
 
 
@@ -236,12 +248,34 @@ class EMAConfig:
 
 @dataclass
 class LossConfig:
-    """Loss function configuration."""
+    """Loss function configuration, see ``timm.loss.create_classification_loss``."""
 
-    jsd_loss: bool = False
-    bce_loss: bool = False
+    # 'ce', 'bce', 'asl', 'poly', 'jsd' (needs aug_splits), 'twoway' / 'zlpr' / 'db' (multilabel only, db needs
+    # class_stats). None = 'ce' for classification, 'bce' for multilabel
+    loss: Optional[str] = None
+    class_stats: Optional[str] = None  # per-class label counts JSON, for derived weights and the db loss
+    loss_pos_weight: Optional[str] = None  # bce / asl positive term weights: 'neg_pos', a value, list or file
+    loss_class_weight: Optional[str] = None  # per-class weights: 'inv_freq', 'effective_num', a value, list or file
+    loss_weight_power: float = 1.0  # exponent for neg_pos / inv_freq weights
+    loss_weight_beta: float = 0.999  # effective_num beta
+    loss_weight_max: Optional[float] = None  # cap for weights derived from class_stats
     bce_sum: bool = False
     bce_target_thresh: Optional[float] = None
+    asl_gamma_pos: float = 1.0
+    asl_gamma_neg: float = 4.0
+    asl_clip: float = 0.05
+    asl_reduction: str = 'batchmean'
+    poly_epsilon: float = 2.0
+    poly_gamma: float = 0.0
+    poly_alpha: Optional[float] = None
+    twoway_tp: float = 4.0
+    twoway_tn: float = 1.0
+    db_neg_scale: float = 2.0
+    db_init_bias: float = 0.05
+    db_focal_gamma: float = 2.0
+    # Deprecated, use loss='jsd' / loss='bce' / loss_pos_weight
+    jsd_loss: bool = False
+    bce_loss: bool = False
     bce_pos_weight: Optional[float] = None
 
 
@@ -321,7 +355,9 @@ class MiscConfig:
     save_epochs: Tuple[int, ...] = ()  # keep a resumable milestone-N checkpoint after N completed epochs
     output: str = ''
     experiment: str = ''
-    eval_metric: str = 'top1'
+    task: str = 'classification'  # 'classification' or 'multilabel'
+    multilabel_threshold: float = 0.5  # sigmoid probability threshold for multi-label F1 metrics
+    eval_metric: Optional[str] = None  # None = top1 for classification, map for multilabel
     tta: int = 0
     save_images: bool = False
     # WandB

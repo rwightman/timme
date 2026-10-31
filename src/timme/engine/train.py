@@ -44,6 +44,7 @@ def train_one_epoch(
         output_dir: Optional[str] = None,
         num_updates_total: Optional[int] = None,
         naflex_mode: bool = False,
+        batch_size_reference: Optional[float] = None,
 ) -> OrderedDict:
     """Run one epoch of training.
 
@@ -70,6 +71,8 @@ def train_one_epoch(
         output_dir: Output directory for saving images/checkpoints.
         num_updates_total: Total number of updates across all epochs.
         naflex_mode: Whether using NaFlex variable-resolution loader.
+        batch_size_reference: Policy-average batch size of a scheduled (variable batch size) loader, the loss is
+            scaled vs it per ``loader.variable_batch_loss_scale``. None for a fixed batch size.
 
     Returns:
         OrderedDict with training metrics (at minimum 'loss').
@@ -208,13 +211,23 @@ def train_one_epoch(
             if device_env.distributed:
                 global_batch_size *= device_env.world_size
 
+            # Scale gradient vs the policy-average batch size of a scheduled loader
+            loss_scale_mode = cfg.loader.variable_batch_loss_scale
+            local_scale = 1.0
+            if batch_size_reference is not None and loss_scale_mode and loss_scale_mode != 'none':
+                local_scale = batch_size / batch_size_reference
+                if loss_scale_mode == 'sqrt':
+                    local_scale = local_scale**0.5
+                elif loss_scale_mode != 'linear':
+                    raise ValueError(f'Invalid variable batch loss scale mode: {loss_scale_mode}')
+
             if has_no_sync and not need_update:
                 with task.no_sync():
                     loss, result = _forward()
-                    _backward(loss)
+                    _backward(local_scale * loss if local_scale != 1.0 else loss)
             else:
                 loss, result = _forward()
-                _backward(loss)
+                _backward(local_scale * loss if local_scale != 1.0 else loss)
 
         losses_m.update(loss.item() * batch_accum_steps, batch_size)
         update_sample_count += global_batch_size

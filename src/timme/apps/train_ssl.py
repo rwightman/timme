@@ -86,6 +86,7 @@ from timme.engine import (
     save_config,
     get_output_dir,
     resolve_ema_dtype,
+    set_loader_epoch,
     get_naflex_patch_size,
 )
 
@@ -503,11 +504,7 @@ def train_ssl(cfg: TrainConfig) -> Optional[float]:
 
     try:
         for epoch in range(start_epoch, end_epoch):
-            # Set epoch for distributed sampler
-            if hasattr(loader_train.dataset, 'set_epoch'):
-                loader_train.dataset.set_epoch(epoch)
-            elif device_env.distributed and hasattr(loader_train.sampler, 'set_epoch'):
-                loader_train.sampler.set_epoch(epoch)
+            set_loader_epoch(loader_train, epoch)
 
             # Train one epoch
             # Note: SSL tasks ignore targets
