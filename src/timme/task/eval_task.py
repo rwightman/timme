@@ -376,7 +376,7 @@ class SSLEvalTask(EvalTask):
         """Apply pooling strategy to features.
 
         Args:
-            features: Feature tensor, typically [B, N, D] for ViT or [B, D] for CNN
+            features: Feature tensor, [B, N, D] for ViT-style encoders, [B, C, H, W] for CNN encoders, or [B, D]
 
         Returns:
             Pooled features [B, D]
@@ -384,8 +384,12 @@ class SSLEvalTask(EvalTask):
         if features.dim() == 2:
             return features
 
+        if features.dim() == 4:
+            # NCHW feature maps (CNN encoders) have no prefix / last token, always global average pool
+            return features.mean(dim=(2, 3))
+
         if features.dim() != 3:
-            raise ValueError(f"Expected 2D or 3D features, got shape {features.shape}")
+            raise ValueError(f"Expected 2D, 3D or 4D features, got shape {features.shape}")
 
         if self.pool == 'avg':
             traits = getattr(getattr(self.model, 'encoder', self.model), 'traits', None)

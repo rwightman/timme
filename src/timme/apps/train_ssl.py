@@ -322,6 +322,8 @@ def train_ssl(cfg: TrainConfig) -> Optional[float]:
     naflex_mode = False
 
     if ssl_method == 'lejepa':
+        if cfg.naflex.naflex_loader:
+            raise ValueError('naflex_loader is not supported with lejepa, the multi-view loader is fixed resolution.')
         # Multi-view methods need special loader that returns [B, V, C, H, W]
         # Disable prefetcher for multi-view (not compatible)
         _logger.info(f'Creating multi-view loader for {ssl_method} with {cfg.ssl.num_views} views')
@@ -446,6 +448,8 @@ def train_ssl(cfg: TrainConfig) -> Optional[float]:
     # rank by training loss (lower is better for most SSL objectives).
     rank_by_knn = cfg.ssl.ssl_eval_metric == 'knn' and loader_eval_ref is not None and loader_eval_probe is not None
     eval_metric = 'knn_acc' if rank_by_knn else 'loss'
+    # Epochs without a KNN eval still write the KNN columns (empty) so summary.csv rows stay aligned with its header
+    empty_eval_metrics = dict.fromkeys(('eval_samples', 'knn_acc'), '') if rank_by_knn else None
     decreasing_metric = not rank_by_knn
 
     if is_primary(device_env):
@@ -590,7 +594,7 @@ def train_ssl(cfg: TrainConfig) -> Optional[float]:
                 utils.update_summary(
                     epoch,
                     train_metrics,
-                    eval_metrics,
+                    eval_metrics if eval_metrics is not None else empty_eval_metrics,
                     filename=os.path.join(output_dir, 'summary.csv'),
                     lr=sum(lrs) / len(lrs),
                     log_wandb=cfg.misc.log_wandb,

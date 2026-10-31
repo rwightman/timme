@@ -137,3 +137,19 @@ def test_eval_knn_checkpoint_keys_normalize_to_bare_encoder():
     ])
     normalized = unwrap_encoder_state_dict(state_dict)
     assert list(normalized) == ['patch_embed.proj.weight']
+
+
+def test_lejepa_knn_eval_pools_cnn_feature_maps():
+    encoder = timme.create_encoder('resnet18')
+    task = LeJEPATask(
+        encoder,
+        proj_dim=8,
+        proj_hidden=16,
+        proj_layers=1,
+        num_slices=4,
+        num_knots=5,
+        verbose=False,
+    )
+    eval_task = task.get_eval_task(use_ema=False)
+    eval_output = eval_task(torch.randn(2, 3, 64, 64), torch.tensor([0, 1]))
+    assert eval_output['features'].shape == (2, encoder.output_dim)
