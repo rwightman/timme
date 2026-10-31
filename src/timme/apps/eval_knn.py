@@ -20,20 +20,17 @@ Usage:
 
 import argparse
 import logging
-import os
 import time
 from collections import OrderedDict
 from functools import partial
 
 import torch
-import torch.nn as nn
 import torch.nn.functional as F
-from torch.utils.data import DataLoader
 
 import timme
 from timme.arch import clean_state_dict
 from timm.data import create_dataset, create_loader, resolve_data_config
-from timm.utils import setup_default_logging, set_jit_fuser, ParseKwargs
+from timm.utils import setup_default_logging, ParseKwargs
 
 _logger = logging.getLogger('eval_knn')
 

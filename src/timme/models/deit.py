@@ -16,7 +16,7 @@ Old checkpoints for distilled DeiT remap via DEIT_DISTILLED_WEIGHT_LAYOUT.
 
 from __future__ import annotations
 
-from typing import Any, Callable, Dict, List, Optional, Tuple, Union
+from typing import Any, Dict, Optional, Tuple
 
 import torch
 import torch.nn as nn
@@ -28,7 +28,6 @@ from ..arch import (
     DistilledImageClassifier,
     ImageClassifier,
     WeightLayout,
-    remap_state_dict,
 )
 from ..heads import TokenLinearHead, TokenSelectHead
 from .vision_transformer import VIT_WEIGHT_LAYOUT, VisionTransformer, VisionTransformerCfg
@@ -332,7 +331,6 @@ def build_deit_distilled_classifier(
 # DeiT shares ViT's checkpoint_filter_fn (handles pos_embed resize, layer-scale
 # rename via adapt_layer_scale=True for DeiT3).
 from timm.models.vision_transformer import checkpoint_filter_fn as _timm1_vit_filter_fn  # noqa: E402
-from functools import partial as _partial  # noqa: E402
 
 
 def _deit_filter_fn(state_dict, model):

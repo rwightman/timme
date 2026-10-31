@@ -9,7 +9,6 @@ import csv
 import json
 import math
 import os
-import sys
 import textwrap
 import time
 

@@ -1,4 +1,4 @@
-"""Checkpoint management utilities for timm engine.
+"""Checkpoint management utilities for timme engine.
 
 Provides functions for saving and loading checkpoints, and setting up
 checkpoint savers for training.
@@ -8,7 +8,6 @@ import logging
 import os
 from typing import Any, Optional
 
-import torch
 import torch.nn as nn
 from torch.optim import Optimizer
 

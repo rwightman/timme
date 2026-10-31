@@ -23,7 +23,6 @@ import torch
 import torch.nn as nn
 
 from timm.layers import (
-    LayerType,
     get_act_layer,
     get_norm_layer,
     make_divisible,
@@ -37,7 +36,7 @@ from timm.models.convnext import (
     named_apply,
 )
 
-from ..arch import ArchTraits, ImageEncoder, ImageClassifier, WeightLayout, remap_state_dict
+from ..arch import ArchTraits, ImageEncoder, ImageClassifier, WeightLayout
 from ..arch import ConfigMixin
 from ..heads import SpatialLinearHead, SpatialNormMlpHead
 

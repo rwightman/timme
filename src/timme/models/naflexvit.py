@@ -15,8 +15,7 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass
-from functools import partial
-from typing import Any, Callable, ClassVar, Dict, FrozenSet, List, Optional, Tuple, Union
+from typing import Any, ClassVar, Dict, FrozenSet, List, Optional, Tuple, Union
 
 import torch
 import torch.nn as nn
@@ -26,7 +25,6 @@ from timm.layers import (
     LayerNorm,
     Mlp,
     PatchDropoutWithIndices,
-    _assert,
     apply_keep_indices_nlc,
     calculate_drop_path_rates,
     disable_compiler,
@@ -35,7 +33,6 @@ from timm.layers import (
 )
 from timm.models._features import FeatureInfo, feature_take_indices
 from timm.models._manipulate import checkpoint, named_apply
-from timm.models.eva import EvaBlock
 from timm.models.naflexvit import (
     NaFlexEmbeds,
     NaFlexRopeIterator,
@@ -43,10 +40,8 @@ from timm.models.naflexvit import (
     create_attention_mask,
     get_block_fn as _timm1_get_block_fn,
     get_init_weights_vit,
-    global_pool_naflex,
 )
 from timm.models.naflexvit import checkpoint_filter_fn as _timm1_naflexvit_filter_fn
-from timm.models.vision_transformer import Block
 
 from ..arch import (
     ArchTraits,

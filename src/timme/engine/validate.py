@@ -1,4 +1,4 @@
-"""Validation utilities for timm engine.
+"""Validation utilities for timme engine.
 
 Provides the validation loop for evaluating model performance.
 """

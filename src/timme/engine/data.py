@@ -1,4 +1,4 @@
-"""Data loading utilities for timm engine.
+"""Data loading utilities for timme engine.
 
 Provides functions for creating datasets and data loaders with
 augmentation pipelines for training and evaluation.
@@ -23,13 +23,7 @@ from timme.data import (
 )
 
 from .config import (
-    AugmentConfig,
-    DataConfig,
     DataSourceConfig,
-    LoaderConfig,
-    MixupConfig,
-    NaFlexConfig,
-    ProbeDataConfig,
     TrainConfig,
     TrainDataConfig,
 )

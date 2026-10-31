@@ -1,4 +1,4 @@
-"""Device and distributed training setup for timm engine.
+"""Device and distributed training setup for timme engine.
 
 Provides utilities for initializing devices, distributed training,
 and automatic mixed precision (AMP).
@@ -76,7 +76,7 @@ def setup_device(cfg: DeviceConfig, seed: int = 42) -> DeviceEnv:
 
     Example::
 
-        from timm.engine import DeviceConfig, setup_device
+        from timme.engine import DeviceConfig, setup_device
 
         cfg = DeviceConfig(device='cuda', amp=True, amp_dtype='bfloat16')
         device_env = setup_device(cfg, seed=42)

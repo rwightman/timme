@@ -1,4 +1,4 @@
-"""Optimizer and learning rate scheduler utilities for timm engine.
+"""Optimizer and learning rate scheduler utilities for timme engine.
 
 Provides functions for creating optimizers with proper learning rate scaling
 and schedulers with warmup support.
@@ -6,7 +6,7 @@ and schedulers with warmup support.
 
 import copy
 import logging
-from typing import Any, Dict, Optional, Tuple
+from typing import Any, Dict, Tuple
 
 import torch
 import torch.nn as nn

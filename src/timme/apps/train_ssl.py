@@ -55,7 +55,6 @@ from argparse import ArgumentParser as ConfigArgumentParser
 from datetime import datetime
 from typing import Optional
 
-import torch
 import torch.nn as nn
 import yaml
 

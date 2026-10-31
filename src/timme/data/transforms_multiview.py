@@ -4,7 +4,7 @@ Creates multiple augmented views of each image for contrastive/joint-embedding m
 like LeJEPA, DINO, SimCLR, etc.
 """
 
-from typing import Callable, List, Optional, Union
+from typing import Callable, List
 
 import torch
 

@@ -1,4 +1,4 @@
-"""Model creation and setup utilities for timm engine.
+"""Model creation and setup utilities for timme engine.
 
 Provides functions for creating models, configuring them for training,
 and setting up model EMA (Exponential Moving Average).
@@ -77,7 +77,7 @@ def create_train_model(
 
     Example::
 
-        from timm.engine import ModelConfig, DeviceConfig, setup_device, create_train_model
+        from timme.engine import ModelConfig, DeviceConfig, setup_device, create_train_model
 
         model_cfg = ModelConfig(model='resnet50', pretrained=True)
         device_cfg = DeviceConfig(amp=True)

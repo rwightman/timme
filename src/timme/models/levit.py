@@ -23,7 +23,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from functools import partial
-from typing import Any, Callable, ClassVar, Dict, FrozenSet, List, Optional, Tuple, Union
+from typing import Any, ClassVar, Dict, FrozenSet, List, Optional, Tuple, Union
 
 import torch
 import torch.nn as nn
@@ -36,11 +36,9 @@ from timm.models.levit import LevitStage, Stem8, Stem16
 from ..arch import (
     ArchTraits,
     DistilledImageClassifier,
-    ImageClassifier,
     ImageEncoder,
     ImageHead,
     WeightLayout,
-    remap_state_dict,
 )
 from ..arch import ConfigMixin
 

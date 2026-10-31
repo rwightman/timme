@@ -1,4 +1,4 @@
-"""Training loop utilities for timm engine.
+"""Training loop utilities for timme engine.
 
 Provides the core training loop functionality including gradient accumulation,
 AMP support, and distributed training handling.
@@ -7,8 +7,7 @@ AMP support, and distributed training handling.
 import logging
 import time
 from collections import OrderedDict
-from contextlib import suppress
-from typing import Any, Callable, Dict, Optional
+from typing import Any, Callable, Optional
 
 import torch
 import torch.nn as nn

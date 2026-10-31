@@ -16,15 +16,13 @@ which runs on the already-pooled 1x1 spatial output.
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Any, Callable, ClassVar, Dict, FrozenSet, List, Optional, Tuple, Type, Union
+from typing import Any, Callable, ClassVar, Dict, FrozenSet, List, Optional, Tuple, Union
 
 import torch
 import torch.nn as nn
 
 from timm.layers import (
-    Linear,
     LayerType,
-    PadType,
     create_conv2d,
     get_norm_act_layer,
 )
@@ -39,7 +37,7 @@ from timm.models._efficientnet_builder import (
 from timm.models._features import FeatureInfo, feature_take_indices
 from timm.models._manipulate import checkpoint_seq
 
-from ..arch import ArchTraits, ImageEncoder, ImageClassifier, WeightLayout, remap_state_dict
+from ..arch import ArchTraits, ImageEncoder, ImageClassifier, WeightLayout
 from ..arch import ConfigMixin
 from ..heads import SpatialEfficientHead
 

@@ -17,7 +17,7 @@ from __future__ import annotations
 import math
 from dataclasses import dataclass
 from functools import partial
-from typing import Any, Callable, ClassVar, Dict, Final, FrozenSet, List, Literal, Optional, Set, Tuple, Type, Union
+from typing import Any, Callable, ClassVar, Dict, Final, FrozenSet, List, Optional, Set, Tuple, Union
 
 import torch
 import torch.nn as nn
@@ -45,7 +45,7 @@ from timm.models.vision_transformer import (
     named_apply,
 )
 
-from ..arch import ArchTraits, ImageEncoder, ImageClassifier, DistilledImageClassifier, WeightLayout, remap_state_dict
+from ..arch import ArchTraits, ImageEncoder, ImageClassifier, WeightLayout
 from ..arch import ConfigMixin
 from ..heads import TokenLinearHead, TokenAttentionHead
 

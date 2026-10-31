@@ -12,7 +12,7 @@ This file shows the pattern that ~30 CNN families would follow.
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Any, Callable, ClassVar, Dict, FrozenSet, List, Optional, Set, Tuple, Type, Union
+from typing import Any, ClassVar, Dict, FrozenSet, List, Optional, Tuple, Type, Union
 
 import torch
 import torch.nn as nn
@@ -23,7 +23,7 @@ from timm.models._features import FeatureInfo, feature_take_indices
 from timm.models._manipulate import checkpoint_seq
 from timm.models.resnet import BasicBlock, Bottleneck, make_blocks
 
-from ..arch import ArchTraits, ImageEncoder, ImageClassifier, WeightLayout, remap_state_dict
+from ..arch import ArchTraits, ImageEncoder, ImageClassifier, WeightLayout
 from ..arch import ConfigMixin
 from ..heads import SpatialLinearHead
 

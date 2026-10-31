@@ -24,6 +24,7 @@ Weight loading chain:
 
 from __future__ import annotations
 
+import os
 from dataclasses import dataclass
 from fnmatch import fnmatch
 from typing import Any, Callable, Dict, List, Optional, Tuple, Union

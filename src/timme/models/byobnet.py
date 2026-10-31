@@ -19,9 +19,9 @@ Notes:
 
 from __future__ import annotations
 
-from dataclasses import dataclass, fields, replace
+from dataclasses import dataclass, fields
 from functools import partial
-from typing import Any, Callable, ClassVar, Dict, FrozenSet, List, Optional, Tuple, Union
+from typing import Any, ClassVar, Dict, FrozenSet, List, Optional, Tuple, Union
 
 import torch
 import torch.nn as nn
@@ -43,7 +43,7 @@ from timm.models.byobnet import (
     reduce_feat_size,
 )
 
-from ..arch import ArchTraits, ImageEncoder, ImageClassifier, WeightLayout, remap_state_dict
+from ..arch import ArchTraits, ImageEncoder, ImageClassifier, WeightLayout
 from ..arch import ConfigMixin
 from ..heads import (
     SpatialAttentionHead,
