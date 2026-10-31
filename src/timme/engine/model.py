@@ -203,11 +203,31 @@ def create_train_model(
     return model, data_config
 
 
+def resolve_ema_dtype(cfg: EMAConfig, model_dtype: Optional[torch.dtype]) -> Optional[torch.dtype]:
+    """Resolve the dtype to keep model EMA weights in.
+
+    A half precision EMA cannot hold the ``(1 - decay) * (model - ema)`` update at typical decay values. bfloat16
+    EMA weights are updated with stochastic rounding (ModelEmaV3 default) so the update accumulates in expectation,
+    float16 (or ``model_ema_force_fp32``) uses a float32 EMA at 2x the EMA memory.
+
+    Args:
+        cfg: EMA configuration.
+        model_dtype: Dtype of the training model weights, None for float32.
+
+    Returns:
+        EMA dtype, or None to keep the model dtype.
+    """
+    if model_dtype == torch.float16 or (model_dtype == torch.bfloat16 and cfg.model_ema_force_fp32):
+        return torch.float32
+    return None
+
+
 def setup_model_ema(
         model: nn.Module,
         cfg: EMAConfig,
         device_env: DeviceEnv,
         resume_path: str = '',
+        seed: int = 0,
 ) -> Optional[ModelEmaV3]:
     """Setup model EMA (Exponential Moving Average).
 
@@ -220,6 +240,7 @@ def setup_model_ema(
         cfg: EMA configuration.
         device_env: Device environment.
         resume_path: Path to checkpoint for resuming EMA weights.
+        seed: Seed for bfloat16 EMA stochastic rounding.
 
     Returns:
         ModelEmaV3 instance if EMA is enabled, None otherwise.
@@ -241,6 +262,8 @@ def setup_model_ema(
         decay=cfg.model_ema_decay,
         use_warmup=cfg.model_ema_warmup,
         device='cpu' if cfg.model_ema_force_cpu else None,
+        dtype=resolve_ema_dtype(cfg, device_env.model_dtype),
+        stochastic_rounding_seed=seed,
     )
 
     # Load EMA weights from checkpoint if resuming

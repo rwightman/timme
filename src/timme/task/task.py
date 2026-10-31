@@ -60,12 +60,16 @@ class TrainingTask(nn.Module):
         self.dtype = dtype if dtype is not None else torch.get_default_dtype()
         self.verbose = verbose
 
-    def to(self, *args, **kwargs):
-        """Move task to device/dtype, keeping self.device and self.dtype in sync."""
-        dummy = torch.empty(0).to(*args, **kwargs)
+    def _apply(self, fn, *args, **kwargs):
+        """Keep self.device and self.dtype in sync with any module conversion.
+
+        Covers .to(), .half(), .cuda() etc. and conversions applied via a parent module.
+        """
+        dummy = fn(torch.empty(0, device=self.device, dtype=self.dtype))
+        result = super()._apply(fn, *args, **kwargs)  # pass through, no `recurse` arg in older PyTorch
         self.device = dummy.device
         self.dtype = dummy.dtype
-        return super().to(*args, **kwargs)
+        return result
 
     def prepare_distributed(
             self,

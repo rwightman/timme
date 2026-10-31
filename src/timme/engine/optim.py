@@ -141,7 +141,7 @@ def create_train_scheduler(
     """Create learning rate scheduler.
 
     This function creates a scheduler with support for:
-    - Various scheduler types (cosine, step, plateau, etc.)
+    - Various scheduler types (cosine, step, wsd, constant, etc.)
     - Warmup periods
     - Noise injection
     - Cycle-based schedules
@@ -162,6 +162,10 @@ def create_train_scheduler(
             optimizer, sched_cfg, updates_per_epoch=1000, device_env
         )
     """
+    if cfg.sched == 'plateau':
+        # Plateau is deprecated in timm and only steps per epoch on a metric, timme steps per update.
+        raise ValueError("The 'plateau' LR scheduler is not supported, it requires per-epoch metric stepping.")
+
     # Build scheduler kwargs. timme train loops step schedules per optimizer
     # update only, and always treat warmup as a prefix to the main schedule.
     sched_kwargs = scheduler_kwargs(cfg)

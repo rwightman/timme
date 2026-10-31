@@ -136,8 +136,8 @@ def test_gemma4_naflex_padded_input_matches_timm():
     ys, xs = torch.meshgrid(torch.arange(pH), torch.arange(pW), indexing='ij')
     coord = torch.stack([ys.flatten(), xs.flatten()], dim=-1).unsqueeze(0).expand(B, -1, -1).contiguous()
     valid = torch.ones(B, N, dtype=torch.bool)
-    valid[1, -9:] = False           # still divisible by k^2 = 9
-    coord[1, -9:] = -1
+    valid[1, -18:] = False          # leaves a 6x3 grid, divisible by k = 3
+    coord[1, -18:] = -1
     inp = dict(patches=patches_ppc, patch_coord=coord, patch_valid=valid)
 
     tm = timm.create_model(timm_name, pretrained=False).eval()

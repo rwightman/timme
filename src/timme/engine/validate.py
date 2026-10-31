@@ -127,10 +127,7 @@ def validate(
                 reduced_loss = loss.data
 
             # Synchronize for accurate timing
-            if device.type == 'cuda':
-                torch.cuda.synchronize()
-            elif device.type == 'npu':
-                torch.npu.synchronize()
+            _device_synchronize(device)
 
             batch_size = input.shape[0] if not isinstance(input, dict) else input['patches'].shape[0]
             losses_m.update(reduced_loss.item(), batch_size)
@@ -173,9 +170,24 @@ def validate(
 def _device_synchronize(device: torch.device) -> None:
     """Synchronize device for accurate timing."""
     if device.type == 'cuda':
-        torch.cuda.synchronize()
+        torch.cuda.synchronize(device)
     elif device.type == 'npu':
-        torch.npu.synchronize()
+        torch.npu.synchronize(device)
+
+
+def _cast_input(input: Any, dtype: Optional[torch.dtype]) -> Any:
+    """Cast prefetched input to the eval model dtype (e.g. float32 EMA of a half precision model).
+
+    NaFlex dict batches only cast the float patches, coords / valid mask are left as is.
+    """
+    if dtype is None:
+        return input
+    if isinstance(input, dict):
+        if input['patches'].dtype != dtype:
+            input = {**input, 'patches': input['patches'].to(dtype=dtype)}
+    elif input.dtype != dtype:
+        input = input.to(dtype=dtype)
+    return input
 
 
 def validate_with_task(
@@ -184,6 +196,7 @@ def validate_with_task(
         device_env: DeviceEnv,
         cfg: TrainConfig,
         log_suffix: str = '',
+        model_dtype: Optional[torch.dtype] = None,
 ) -> Dict[str, float]:
     """Validation using EvalTask with full engine features.
 
@@ -196,6 +209,8 @@ def validate_with_task(
         device_env: Device environment
         cfg: Training configuration
         log_suffix: Suffix for log messages (e.g., ' (EMA)')
+        model_dtype: Dtype of the evaluated model when it differs from the training model dtype
+            (e.g. a float32 EMA), input is cast to it. None uses ``device_env.model_dtype``.
 
     Returns:
         Final metrics dict from eval_task.compute_metrics()
@@ -209,7 +224,8 @@ def validate_with_task(
     batch_time_m = AverageMeter()
 
     device = device_env.device
-    model_dtype = device_env.model_dtype
+    input_dtype = model_dtype  # explicit eval model dtype, cast prefetched input to it
+    model_dtype = model_dtype or device_env.model_dtype
     amp_autocast = device_env.amp_autocast
 
     eval_task.reset()
@@ -224,6 +240,8 @@ def validate_with_task(
             if not cfg.loader.prefetcher:
                 input = input.to(device=device, dtype=model_dtype)
                 target = target.to(device=device)
+            else:
+                input = _cast_input(input, input_dtype)
 
             if cfg.device.channels_last:
                 input = input.contiguous(memory_format=torch.channels_last)
@@ -324,6 +342,7 @@ def validate_knn(
         device_env: DeviceEnv,
         cfg: TrainConfig,
         log_suffix: str = '',
+        model_dtype: Optional[torch.dtype] = None,
 ) -> Dict[str, float]:
     """KNN evaluation using train set as gallery, val set as queries.
 
@@ -341,6 +360,8 @@ def validate_knn(
         device_env: Device environment
         cfg: Training configuration
         log_suffix: Suffix for log messages
+        model_dtype: Dtype of the evaluated model when it differs from the training model dtype
+            (e.g. a float32 EMA), input is cast to it. None uses ``device_env.model_dtype``.
 
     Returns:
         Dict with 'knn_acc' and other metrics from compute_metrics()
@@ -354,7 +375,8 @@ def validate_knn(
         print(f"KNN accuracy: {metrics['knn_acc']:.2f}%")
     """
     device = device_env.device
-    model_dtype = device_env.model_dtype
+    input_dtype = model_dtype  # explicit eval model dtype, cast prefetched input to it
+    model_dtype = model_dtype or device_env.model_dtype
     amp_autocast = device_env.amp_autocast
 
     # === Pass 1: Extract gallery features from training set ===
@@ -368,6 +390,8 @@ def validate_knn(
             if not cfg.loader.prefetcher:
                 input = input.to(device=device, dtype=model_dtype)
                 target = target.to(device=device)
+            else:
+                input = _cast_input(input, input_dtype)
 
             if cfg.device.channels_last:
                 input = input.contiguous(memory_format=torch.channels_last)
@@ -397,6 +421,8 @@ def validate_knn(
             if not cfg.loader.prefetcher:
                 input = input.to(device=device, dtype=model_dtype)
                 target = target.to(device=device)
+            else:
+                input = _cast_input(input, input_dtype)
 
             if cfg.device.channels_last:
                 input = input.contiguous(memory_format=torch.channels_last)

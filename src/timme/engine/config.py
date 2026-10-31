@@ -202,7 +202,7 @@ class SchedulerConfig:
     sched: str = 'cosine'
     epochs: int = 300
     start_epoch: Optional[int] = None
-    decay_epochs: float = 90
+    decay_epochs: Optional[float] = None  # None = 90 (step), 0.2 fraction of schedule (wsd / rsqrt)
     decay_milestones: Tuple[int, ...] = (90, 180, 270)
     decay_rate: float = 0.1
     warmup_epochs: int = 5
@@ -217,6 +217,8 @@ class SchedulerConfig:
     lr_cycle_decay: float = 0.5
     lr_cycle_limit: int = 1
     lr_k_decay: float = 1.0
+    lr_decay_fn: Optional[str] = None  # wsd / rsqrt decay phase fn, None = '1-sqrt' (wsd), 'linear' (rsqrt)
+    lr_stable_timescale: Optional[float] = None  # rsqrt timescale in epochs, None = warmup_epochs
     epoch_repeats: float = 0.0
 
 
@@ -227,6 +229,7 @@ class EMAConfig:
     model_ema: bool = False
     model_ema_decay: float = 0.9998
     model_ema_force_cpu: bool = False
+    model_ema_force_fp32: bool = False  # float32 EMA for bfloat16 models (float16 models always use a float32 EMA)
     model_ema_warmup: bool = False
 
 

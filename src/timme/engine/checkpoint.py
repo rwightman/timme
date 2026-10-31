@@ -30,6 +30,7 @@ def setup_checkpoint_saver(
         device_env: DeviceEnv,
         model_ema: Optional[Any] = None,
         decreasing_metric: bool = False,
+        resume_path: str = '',
 ) -> Optional[CheckpointSaver]:
     """Setup checkpoint saver for training.
 
@@ -50,6 +51,8 @@ def setup_checkpoint_saver(
         model_ema: Model EMA instance (optional). If None and model is a
             TrainingTask with trainable_module_ema, uses that instead.
         decreasing_metric: If True, lower metric values are better.
+        resume_path: Checkpoint being resumed. When it lives in ``output_dir`` (resuming in place), the saver's
+            checkpoint history and best metric tracking are restored from it.
 
     Returns:
         CheckpointSaver instance on primary process, None otherwise.
@@ -97,6 +100,9 @@ def setup_checkpoint_saver(
     )
 
     saver = CheckpointSaver(**saver_kwargs)
+    if resume_path and os.path.dirname(os.path.abspath(resume_path)) == os.path.abspath(output_dir):
+        # Resuming in place, carry on the ranked checkpoint history and best metric tracking
+        saver.load_state_dict_from_checkpoint(resume_path)
 
     return saver
 

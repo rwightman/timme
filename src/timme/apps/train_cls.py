@@ -72,6 +72,7 @@ from timme.engine import (
     DeviceEnv,
     setup_device,
     is_primary,
+    check_naflex_config,
     create_train_model,
     create_train_loader,
     create_eval_loader,
@@ -83,6 +84,7 @@ from timme.engine import (
     resume_training,
     save_config,
     get_output_dir,
+    resolve_ema_dtype,
     get_model_num_classes,
     get_naflex_patch_size,
 )
@@ -275,6 +277,7 @@ def train_cls(cfg: TrainConfig) -> Optional[float]:
         best_metric = train_cls(cfg)
     """
     # Setup device and distributed training
+    check_naflex_config(cfg)
     device_env = setup_device(cfg.device, seed=cfg.misc.seed)
 
     if device_env.distributed:
@@ -328,12 +331,15 @@ def train_cls(cfg: TrainConfig) -> Optional[float]:
     task = create_task(model, cfg, train_loss_fn, device_env)
 
     # Setup task-internal EMA (must be before DDP)
+    ema_dtype = resolve_ema_dtype(cfg.ema, device_env.model_dtype)
     if cfg.ema.model_ema:
         ema_device = 'cpu' if cfg.ema.model_ema_force_cpu else None
         task.setup_ema(
             decay=cfg.ema.model_ema_decay,
             warmup=cfg.ema.model_ema_warmup,
             device=ema_device,
+            dtype=ema_dtype,
+            stochastic_rounding_seed=cfg.misc.seed,
         )
 
     # Create optimizer after task construction so task-owned parameters are included.
@@ -404,6 +410,7 @@ def train_cls(cfg: TrainConfig) -> Optional[float]:
             output_dir,
             device_env,
             decreasing_metric=decreasing_metric,
+            resume_path=cfg.model.resume,
         )
 
         # Save config
@@ -429,9 +436,13 @@ def train_cls(cfg: TrainConfig) -> Optional[float]:
     if lr_scheduler is not None and start_epoch > 0:
         lr_scheduler.step_update(start_epoch * updates_per_epoch)
 
-    # Training loop
-    best_metric = None
-    best_epoch = None
+    if output_dir is not None:
+        # A resumed run re-logs from start_epoch, a fresh run into an existing dir starts a new summary
+        utils.trim_summary(os.path.join(output_dir, 'summary.csv'), start_epoch)
+
+    # Training loop, best tracking carries over from the saver when resuming in place
+    best_metric = saver.best_metric if saver is not None else None
+    best_epoch = saver.best_epoch if saver is not None else None
 
     try:
         for epoch in range(start_epoch, num_epochs):
@@ -492,6 +503,7 @@ def train_cls(cfg: TrainConfig) -> Optional[float]:
                         device_env,
                         cfg,
                         log_suffix=' (EMA)',
+                        model_dtype=ema_dtype,
                     )
                     eval_metrics = ema_eval_metrics
 
@@ -504,7 +516,6 @@ def train_cls(cfg: TrainConfig) -> Optional[float]:
                     eval_metrics,
                     filename=os.path.join(output_dir, 'summary.csv'),
                     lr=sum(lrs) / len(lrs),
-                    write_header=best_metric is None,
                     log_wandb=cfg.misc.log_wandb,
                 )
 

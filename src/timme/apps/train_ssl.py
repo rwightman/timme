@@ -69,6 +69,7 @@ from timme.engine import (
     DataSourceConfig,
     setup_device,
     is_primary,
+    check_naflex_config,
     create_train_model,
     create_train_loader,
     create_multiview_train_loader,
@@ -81,6 +82,7 @@ from timme.engine import (
     resume_training,
     save_config,
     get_output_dir,
+    resolve_ema_dtype,
     get_naflex_patch_size,
 )
 
@@ -276,6 +278,7 @@ def train_ssl(cfg: TrainConfig) -> Optional[float]:
         )
 
     # Setup device and distributed training
+    check_naflex_config(cfg)
     device_env = setup_device(cfg.device, seed=cfg.misc.seed)
 
     if device_env.distributed:
@@ -372,12 +375,15 @@ def train_ssl(cfg: TrainConfig) -> Optional[float]:
     task = create_ssl_task(model, cfg, device_env)
 
     # Setup task-internal EMA (must be before DDP)
+    ema_dtype = resolve_ema_dtype(cfg.ema, device_env.model_dtype)
     if cfg.ema.model_ema:
         ema_device = 'cpu' if cfg.ema.model_ema_force_cpu else None
         task.setup_ema(
             decay=cfg.ema.model_ema_decay,
             warmup=cfg.ema.model_ema_warmup,
             device=ema_device,
+            dtype=ema_dtype,
+            stochastic_rounding_seed=cfg.misc.seed,
         )
 
     # Create optimizer after task construction so projectors/decoders are included.
@@ -430,9 +436,12 @@ def train_ssl(cfg: TrainConfig) -> Optional[float]:
     # Setup output directory and checkpoint saver
     output_dir = None
     saver = None
-    # For SSL, we track loss (lower is better for most SSL objectives)
-    eval_metric = 'loss'
-    decreasing_metric = True
+    # Checkpoints are ranked by one metric for the whole run so the saver history stays comparable. With KNN eval,
+    # rank by KNN accuracy (higher is better), epochs without a KNN eval are kept as unranked checkpoints. Otherwise
+    # rank by training loss (lower is better for most SSL objectives).
+    rank_by_knn = cfg.ssl.ssl_eval_metric == 'knn' and loader_eval_ref is not None and loader_eval_probe is not None
+    eval_metric = 'knn_acc' if rank_by_knn else 'loss'
+    decreasing_metric = not rank_by_knn
 
     if is_primary(device_env):
         exp_name = cfg.misc.experiment or '-'.join([
@@ -450,6 +459,7 @@ def train_ssl(cfg: TrainConfig) -> Optional[float]:
             output_dir,
             device_env,
             decreasing_metric=decreasing_metric,
+            resume_path=cfg.model.resume,
         )
 
         # Save config
@@ -475,9 +485,13 @@ def train_ssl(cfg: TrainConfig) -> Optional[float]:
     if lr_scheduler is not None and start_epoch > 0:
         lr_scheduler.step_update(start_epoch * updates_per_epoch)
 
-    # Training loop
-    best_metric = None
-    best_epoch = None
+    if output_dir is not None:
+        # A resumed run re-logs from start_epoch, a fresh run into an existing dir starts a new summary
+        utils.trim_summary(os.path.join(output_dir, 'summary.csv'), start_epoch)
+
+    # Training loop, best tracking carries over from the saver when resuming in place
+    best_metric = saver.best_metric if saver is not None else None
+    best_epoch = saver.best_epoch if saver is not None else None
 
     try:
         for epoch in range(start_epoch, num_epochs):
@@ -520,7 +534,7 @@ def train_ssl(cfg: TrainConfig) -> Optional[float]:
             # For SSL, use training loss as the epoch metric (eval loss isn't useful)
             # Only run feature-based eval (knn, retrieval, etc.) if configured
             eval_metrics = None
-            latest_metric = train_metrics['loss']
+            latest_metric = None if rank_by_knn else train_metrics['loss']
 
             # Check if this is a feature-based eval epoch
             run_feature_eval = (
@@ -555,20 +569,15 @@ def train_ssl(cfg: TrainConfig) -> Optional[float]:
                         loader_eval_probe,
                         device_env,
                         cfg,
+                        model_dtype=ema_dtype if task.has_ema() else None,
                     )
                     latest_metric = eval_metrics.get('knn_acc', 0.0)
-                    if saver is not None:
-                        saver.decreasing = False  # Higher KNN accuracy is better
 
                     if is_primary(device_env):
                         _logger.info(f'KNN accuracy: {latest_metric:.2f}%')
                 else:
                     # Future: retrieval, prototype, etc.
                     _logger.warning(f'Eval metric {cfg.ssl.ssl_eval_metric} not yet implemented')
-            else:
-                # Use training loss for checkpointing
-                if saver is not None:
-                    saver.decreasing = True  # Lower loss is better
 
             # Update summary
             if output_dir is not None:
@@ -579,7 +588,6 @@ def train_ssl(cfg: TrainConfig) -> Optional[float]:
                     eval_metrics,
                     filename=os.path.join(output_dir, 'summary.csv'),
                     lr=sum(lrs) / len(lrs),
-                    write_header=best_metric is None,
                     log_wandb=cfg.misc.log_wandb,
                 )
 
@@ -595,7 +603,7 @@ def train_ssl(cfg: TrainConfig) -> Optional[float]:
         torch.distributed.destroy_process_group()
 
     if best_metric is not None:
-        _logger.info(f'*** Best loss: {best_metric} (epoch {best_epoch})')
+        _logger.info(f'*** Best {eval_metric}: {best_metric} (epoch {best_epoch})')
 
     # Reminder about evaluation
     if is_primary(device_env):

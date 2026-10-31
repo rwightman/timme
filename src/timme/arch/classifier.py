@@ -12,7 +12,9 @@ forward()          = features -> head
 
 from __future__ import annotations
 
-from typing import Optional, Set
+import re
+import warnings
+from typing import Dict, Optional, Set, Union
 
 import torch
 import torch.nn as nn
@@ -73,13 +75,21 @@ class ImageClassifier(nn.Module):
         """Encoder features. Delegates to encoder.forward()."""
         return self.encoder(x, **kwargs)
 
-    def forward_head(self, x: torch.Tensor, pre_logits: bool = False) -> torch.Tensor:
-        """Head output. Delegates to head.forward()."""
-        return self.head(x, pre_logits=pre_logits)
+    def forward_head(
+            self,
+            x: Union[torch.Tensor, Dict[str, torch.Tensor]],
+            pre_logits: bool = False,
+    ) -> torch.Tensor:
+        """Head output. Delegates to head.forward().
+
+        NaFlex encoders return ``{'patches', 'patch_valid'}`` for NaFlex inputs, ``patch_valid`` is passed on
+        to the head for masked pooling.
+        """
+        return _call_head(self.head, x, pre_logits=pre_logits)
 
     def forward(self, x: torch.Tensor, **kwargs) -> torch.Tensor:
         x = self.encoder(x, **kwargs)
-        return self.head(x)
+        return self.forward_head(x)
 
     # ------------------------------------------------------------------
     # Delegated intermediate features
@@ -90,7 +100,15 @@ class ImageClassifier(nn.Module):
         return self.encoder.forward_intermediates(x, **kwargs)
 
     def prune_intermediate_layers(self, indices=1, prune_norm=False):
-        return self.encoder.prune_intermediate_layers(indices, prune_norm=prune_norm)
+        prev_dim = self.encoder.output_dim
+        take_indices = self.encoder.prune_intermediate_layers(indices, prune_norm=prune_norm)
+        if self.encoder.output_dim != prev_dim:
+            warnings.warn(
+                f'Pruning before the final feature changed the encoder output width ({prev_dim} -> '
+                f'{self.encoder.output_dim}), the head no longer matches. Use forward_intermediates() / '
+                f'forward_features(), or build a bare encoder via create_encoder().'
+            )
+        return take_indices
 
     # ------------------------------------------------------------------
     # Delegated utilities
@@ -150,13 +168,17 @@ class DistilledImageClassifier(ImageClassifier):
     def set_distilled_training(self, enable: bool = True) -> None:
         self.distilled_training = enable
 
-    def forward_head(self, x: torch.Tensor, pre_logits: bool = False) -> torch.Tensor:
+    def forward_head(
+            self,
+            x: Union[torch.Tensor, Dict[str, torch.Tensor]],
+            pre_logits: bool = False,
+    ) -> torch.Tensor:
         if pre_logits:
-            x_cls = self.head(x, pre_logits=True)
-            x_dist = self.head_dist(x, pre_logits=True)
+            x_cls = _call_head(self.head, x, pre_logits=True)
+            x_dist = _call_head(self.head_dist, x, pre_logits=True)
             return (x_cls + x_dist) / 2
-        x_cls = self.head(x)
-        x_dist = self.head_dist(x)
+        x_cls = _call_head(self.head, x)
+        x_dist = _call_head(self.head_dist, x)
         if self.distilled_training and self.training and not torch.jit.is_scripting():
             return x_cls, x_dist
         return (x_cls + x_dist) / 2
@@ -171,10 +193,36 @@ class DistilledImageClassifier(ImageClassifier):
 # ---------------------------------------------------------------------------
 
 
+def _call_head(
+        head: nn.Module,
+        x: Union[torch.Tensor, Dict[str, torch.Tensor]],
+        pre_logits: bool = False,
+) -> torch.Tensor:
+    """Call a head on encoder output, unpacking NaFlex dict features (patches + patch_valid)."""
+    if isinstance(x, dict):
+        return head(x['patches'], pre_logits=pre_logits, patch_valid=x.get('patch_valid'))
+    return head(x, pre_logits=pre_logits)
+
+
+def _prefix_regex(prefix: str, regex: str) -> str:
+    """Anchor a group_matcher regex under a module prefix.
+
+    Encoder matchers anchor their first alternative with ``^`` (e.g. ``^cls_token|pos_embed``). A plain string
+    prefix would leave ``^`` mid-pattern (never matches) and the other alternatives unanchored, so strip leading
+    anchors from each alternative and wrap the whole pattern in a non-capturing group after the escaped prefix.
+    Capture groups (block indices) keep their numbering.
+    """
+    regex = re.sub(r'(^|\|)\^', r'\1', regex)
+    return '^' + re.escape(prefix) + '(?:' + regex + ')'
+
+
 def _prefix_pattern(prefix: str, pattern):
     """Add a prefix to group_matcher regex patterns."""
     if isinstance(pattern, str):
-        return prefix + pattern
+        return _prefix_regex(prefix, pattern)
     if isinstance(pattern, (list, tuple)):
-        return [(prefix + p if isinstance(p, str) else (prefix + p[0], p[1])) for p in pattern]
+        return [
+            (_prefix_regex(prefix, p) if isinstance(p, str) else (_prefix_regex(prefix, p[0]), p[1]))
+            for p in pattern
+        ]
     return pattern

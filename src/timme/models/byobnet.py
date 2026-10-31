@@ -32,7 +32,9 @@ from timm.layers import (
     to_2tuple,
 )
 from timm.models._features import FeatureInfo, feature_take_indices
+from timm.models._manipulate import checkpoint_seq
 from timm.models.byobnet import (
+    Stem,
     _init_weights,
     create_byob_stages,
     create_byob_stem,
@@ -263,8 +265,6 @@ class ByobNet(ImageEncoder):
     def _forward_features(self, x: torch.Tensor) -> torch.Tensor:
         x = self.stem(x)
         if self.grad_checkpointing and not torch.jit.is_scripting():
-            from timm.models._manipulate import checkpoint_seq
-
             x = checkpoint_seq(self.stages, x, flatten=True)
         else:
             x = self.stages(x)
@@ -281,35 +281,59 @@ class ByobNet(ImageEncoder):
             intermediates_only: bool = False,
             exclude_final_conv: bool = False,
     ) -> Union[List[torch.Tensor], Tuple[torch.Tensor, List[torch.Tensor]]]:
+        """Forward features that returns intermediates.
+
+        Feature indices follow ``feature_info`` (``stage_ends``): index 0 is the stem tap (taken before the final
+        stem stride for multi-stride stems), the following indices are the stages that end at a new reduction, and
+        the final index includes ``final_conv`` when present.
+
+        Args:
+            x: Input image tensor.
+            indices: Take last n features if int, all if None, select matching indices if sequence.
+            norm: Unused, no final norm.
+            stop_early: Stop iterating over stages when last desired intermediate hit.
+            output_fmt: Shape of intermediate feature outputs.
+            intermediates_only: Only return intermediate features.
+            exclude_final_conv: Exclude final_conv from the last intermediate.
+        """
         assert output_fmt in ('NCHW',), 'Output shape must be NCHW.'
         intermediates: List[torch.Tensor] = []
-        # Stem is index 0, stages are 1..N, final_conv is N+1 (when present)
-        n_feats = 1 + len(self.stages) + (0 if isinstance(self.final_conv, nn.Identity) else 1)
-        take_indices, max_index = feature_take_indices(n_feats, indices)
+        take_indices, max_index = feature_take_indices(len(self.stage_ends), indices)
+        take_indices = [self.stage_ends[i] for i in take_indices]
+        max_index = self.stage_ends[max_index]
 
-        feat_idx = 0
-        x = self.stem(x)
+        feat_idx = 0  # stem is index 0
+        if hasattr(self.stem, 'forward_intermediates'):
+            # returns last intermediate features in stem (before final stride in stride > 2 stems)
+            x, x_inter = self.stem.forward_intermediates(x)
+        else:
+            x, x_inter = self.stem(x), None
         if feat_idx in take_indices:
-            intermediates.append(x)
+            intermediates.append(x if x_inter is None else x_inter)
 
+        last_idx = self.stage_ends[-1]
         if torch.jit.is_scripting() or not stop_early:
             stages = self.stages
         else:
             stages = self.stages[:max_index]
         for stage in stages:
             feat_idx += 1
-            x = stage(x)
+            if self.grad_checkpointing and not torch.jit.is_scripting():
+                x = checkpoint_seq(stage, x)
+            else:
+                x = stage(x)
+            if not exclude_final_conv and feat_idx == last_idx:
+                # final_conv is part of the last feature output (if present)
+                x = self.final_conv(x)
             if feat_idx in take_indices:
-                intermediates.append(x)
-
-        if not isinstance(self.final_conv, nn.Identity):
-            feat_idx += 1
-            x = self.final_conv(x)
-            if not exclude_final_conv and feat_idx in take_indices:
                 intermediates.append(x)
 
         if intermediates_only:
             return intermediates
+
+        if exclude_final_conv and feat_idx == last_idx:
+            x = self.final_conv(x)
+
         return x, intermediates
 
     def prune_intermediate_layers(
@@ -317,13 +341,16 @@ class ByobNet(ImageEncoder):
             indices: Union[int, List[int]] = 1,
             prune_norm: bool = False,
     ) -> List[int]:
-        n_feats = 1 + len(self.stages) + (0 if isinstance(self.final_conv, nn.Identity) else 1)
-        take_indices, max_index = feature_take_indices(n_feats, indices)
-        # Keep stages up to max_index (index 0 is stem, stages start at 1)
-        stage_keep = max(max_index - 1, 0)
-        if stage_keep < len(self.stages):
-            self.stages = nn.Sequential(*list(self.stages)[:stage_keep])
+        take_indices, max_index = feature_take_indices(len(self.stage_ends), indices)
+        num_chs = self.feature_info[max_index]['num_chs']
+        max_index = self.stage_ends[max_index]
+        self.stages = self.stages[:max_index]  # truncate blocks w/ stem as idx 0
+        if max_index < self.stage_ends[-1]:
             self.final_conv = nn.Identity()
+            # features now end at the last kept tap
+            self.traits.output_dim = num_chs
+        if max_index == 0 and isinstance(self.stem, Stem):
+            self.stem.prune_to_tap()  # stem feature may be taken before the final stem conv / pool
         return take_indices
 
 

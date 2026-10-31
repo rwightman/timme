@@ -156,6 +156,10 @@ def _resolve(name: str) -> Tuple[_FamilyEntry, Any, Dict[str, Any]]:
     return entry, cfg, pcfg
 
 
+# Pretrained cfg keys that locate a weight file whose format custom_load describes.
+_PRETRAINED_SOURCE_KEYS = ('file', 'url', 'hf_hub_id', 'hf_hub_filename')
+
+
 def _merge_pretrained_cfg(
         pcfg: Dict[str, Any],
         pretrained_cfg: Optional[Union[str, Dict[str, Any], Any]] = None,
@@ -177,6 +181,11 @@ def _merge_pretrained_cfg(
     else:
         pcfg = dict(pcfg)
     if pretrained_cfg_overlay:
+        pretrained_cfg_overlay = dict(pretrained_cfg_overlay)
+        if any(pretrained_cfg_overlay.get(k) for k in _PRETRAINED_SOURCE_KEYS):
+            # custom_load describes the format of the registry weight source. Supplying a non-empty source
+            # resets it unless explicitly set (e.g. custom_load=True for a local copy of original .npz weights).
+            pretrained_cfg_overlay.setdefault('custom_load', False)
         pcfg.update(pretrained_cfg_overlay)
     return pcfg
 

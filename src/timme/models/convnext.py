@@ -313,9 +313,13 @@ class ConvNeXt(ImageEncoder):
             prune_norm: bool = False,
     ) -> List[int]:
         take_indices, max_index = feature_take_indices(len(self.stages), indices)
+        prune_end = max_index < len(self.stages) - 1
         self.stages = self.stages[:max_index + 1]
-        if prune_norm:
-            self.norm_pre = nn.Identity()
+        if prune_norm or prune_end:
+            self.norm_pre = nn.Identity()  # final norm is sized for (and only applied to) the last stage
+        if prune_end:
+            # features now end at the last kept tap
+            self.traits.output_dim = self.feature_info[max_index]['num_chs']
         return take_indices
 
 

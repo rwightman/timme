@@ -195,6 +195,23 @@ def create_eval_dataset(
     return dataset
 
 
+def check_naflex_config(cfg: TrainConfig) -> None:
+    """Reject loader / device options that are incompatible with the NaFlex loader.
+
+    NaFlex batches are dicts of patch tensors, so they require the prefetcher (device transfer) and have no
+    channels-last layout.
+
+    Raises:
+        ValueError: If an incompatible option is combined with ``naflex.naflex_loader``.
+    """
+    if not cfg.naflex.naflex_loader:
+        return
+    if not cfg.loader.prefetcher:
+        raise ValueError('naflex_loader requires the prefetcher, prefetcher=False is not supported.')
+    if cfg.device.channels_last:
+        raise ValueError('channels_last does not apply to naflex_loader patch sequences.')
+
+
 def create_train_loader(
         cfg: TrainConfig,
         data_config: Dict[str, Any],
@@ -421,6 +438,7 @@ def create_eval_loader(
         interpolation=data_config['interpolation'],
         num_workers=eval_workers,
         crop_pct=data_config['crop_pct'],
+        crop_mode=data_config.get('crop_mode'),
     )
 
     if cfg.naflex.naflex_loader:
@@ -582,6 +600,7 @@ def create_multiview_eval_loader(
         mean=data_config['mean'],
         std=data_config['std'],
         crop_pct=data_config['crop_pct'],
+        crop_mode=data_config.get('crop_mode'),
         use_prefetcher=False,
     )
 

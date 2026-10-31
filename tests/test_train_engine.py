@@ -1,0 +1,281 @@
+"""CPU tests for the training engine: schedulers, grad accumulation, checkpoint saver, task metadata."""
+
+import csv
+import os
+from contextlib import suppress
+
+import pytest
+import torch
+import torch.nn as nn
+
+from timm import utils
+
+from timme.engine import TrainConfig, check_naflex_config, resolve_ema_dtype, setup_checkpoint_saver
+from timme.engine.config import EMAConfig, SchedulerConfig
+from timme.engine.device import DeviceEnv
+from timme.engine.optim import create_train_scheduler
+from timme.engine.train import train_one_epoch
+from timme.task import FeatureDistillationTask, LogitDistillationTask, TrainingTask
+from timme.task.checkpoint_saver import CheckpointSaver
+
+
+def _cpu_device_env(model_dtype=None):
+    return DeviceEnv(
+        device=torch.device('cpu'),
+        world_size=1,
+        rank=0,
+        local_rank=0,
+        distributed=False,
+        amp_autocast=suppress,
+        loss_scaler=None,
+        model_dtype=model_dtype,
+    )
+
+
+class TinyFeatureModel(nn.Module):
+    def __init__(self, in_chans=3, num_classes=3, hidden=5):
+        super().__init__()
+        self.num_classes = num_classes
+        self.in_chans = in_chans
+        self.num_features = hidden
+        self.pretrained_cfg = {'mean': (0.5, 0.5, 0.5), 'std': (0.25, 0.25, 0.25)}
+        self.stem = nn.Linear(in_chans, hidden)
+        self.head = nn.Linear(hidden, num_classes)
+
+    def forward_features(self, x):
+        return self.stem(x.mean((2, 3)))
+
+    def forward_head(self, x, pre_logits=False):
+        return x if pre_logits else self.head(x)
+
+    def forward(self, x):
+        return self.forward_head(self.forward_features(x))
+
+
+class SumTask(TrainingTask):
+    """Loss is ``w * x.sum()`` so the per micro-batch gradient of ``w`` is the summed input."""
+
+    def __init__(self):
+        super().__init__(verbose=False)
+        self.trainable_module = nn.Linear(1, 1, bias=False)
+        nn.init.zeros_(self.trainable_module.weight)
+
+    def get_trainable_module(self, ema: bool = False):
+        return None if ema else self.trainable_module
+
+    def forward(self, input, target):
+        return {'loss': self.trainable_module.weight.sum() * input.sum()}
+
+
+# --- Schedulers ---
+
+@pytest.mark.parametrize('sched', ['cosine', 'step', 'wsd', 'rsqrt', 'constant'])
+def test_scheduler_config_defaults_create(sched):
+    cfg = SchedulerConfig(sched=sched, epochs=10, warmup_epochs=1)
+    assert cfg.decay_epochs is None
+    optimizer = torch.optim.SGD(nn.Linear(2, 2).parameters(), lr=0.1)
+    scheduler, num_epochs = create_train_scheduler(optimizer, cfg, updates_per_epoch=10, device_env=_cpu_device_env())
+    assert scheduler is not None
+    assert num_epochs == 11  # warmup is always a prefix in timme
+    if sched == 'step':
+        assert scheduler.decay_t == 900  # 90 epoch default decay interval, stepped per update
+    elif sched in ('wsd', 'rsqrt'):
+        assert scheduler.decay_t == 20  # 0.2 of the 10 epoch schedule, stepped per update
+
+
+def test_scheduler_wsd_decay_fn_passthrough():
+    cfg = SchedulerConfig(sched='wsd', epochs=10, warmup_epochs=0, lr_decay_fn='linear', decay_epochs=0.5)
+    optimizer = torch.optim.SGD(nn.Linear(2, 2).parameters(), lr=0.1)
+    scheduler, _ = create_train_scheduler(optimizer, cfg, updates_per_epoch=4, device_env=_cpu_device_env())
+    assert scheduler.decay_t == 20
+    assert scheduler.decay_fn == 'linear'
+
+
+def test_scheduler_plateau_rejected():
+    optimizer = torch.optim.SGD(nn.Linear(2, 2).parameters(), lr=0.1)
+    with pytest.raises(ValueError, match='plateau'):
+        create_train_scheduler(optimizer, SchedulerConfig(sched='plateau'), 10, _cpu_device_env())
+
+
+# --- Grad accumulation ---
+
+@pytest.mark.parametrize('num_batches,accum_steps', [(13, 8), (22, 8), (8, 3), (6, 3), (5, 1)])
+def test_grad_accum_remainder(num_batches, accum_steps):
+    cfg = TrainConfig()
+    cfg.loader.prefetcher = False
+    cfg.model.grad_accum_steps = accum_steps
+    cfg.misc.log_interval = 1000
+    task = SumTask()
+    optimizer = torch.optim.SGD(task.trainable_module.parameters(), lr=1.0)
+
+    step_grads = []
+    orig_step = optimizer.step
+
+    def _step(*args, **kwargs):
+        step_grads.append(task.trainable_module.weight.grad.item())
+        return orig_step(*args, **kwargs)
+
+    optimizer.step = _step
+
+    class _Sched:
+        updates = []
+
+        def step_update(self, num_updates, metric=None):
+            self.updates.append(num_updates)
+
+    sched = _Sched()
+    loader = [(torch.ones(2, 1), torch.zeros(2)) for _ in range(num_batches)]
+    metrics = train_one_epoch(
+        epoch=0,
+        task=task,
+        loader=loader,
+        optimizer=optimizer,
+        device_env=_cpu_device_env(),
+        cfg=cfg,
+        lr_scheduler=sched,
+    )
+
+    expected_updates = (num_batches + accum_steps - 1) // accum_steps
+    assert sched.updates == list(range(1, expected_updates + 1))
+    # Every update averages its micro-batches, each micro-batch contributes input.sum() == 2 to the gradient
+    assert step_grads == pytest.approx([2.0] * expected_updates)
+    # Logged loss is the unscaled per micro-batch loss, w is -2 * i after i updates w/ lr 1.0 so the loss is -4 * i
+    assert metrics['loss'] == pytest.approx(
+        sum(-4.0 * i for i in range(expected_updates) for _ in range(min(accum_steps, num_batches - i * accum_steps)))
+        / num_batches
+    )
+
+
+# --- Checkpoint saver ---
+
+def _make_saver(tmp_path, max_history=3, decreasing=False):
+    model = nn.Linear(2, 2)
+    optimizer = torch.optim.SGD(model.parameters(), lr=0.1)
+    return CheckpointSaver(
+        model,
+        optimizer,
+        checkpoint_dir=str(tmp_path),
+        recovery_dir=str(tmp_path),
+        max_history=max_history,
+        decreasing=decreasing,
+    )
+
+
+def test_checkpoint_saver_metric_none(tmp_path):
+    saver = _make_saver(tmp_path)
+    assert saver.save_checkpoint(0, None) == (None, None)
+    assert saver.save_checkpoint(1, None) == (None, None)
+    # Ranked checkpoint goes ahead of unranked ones, mixing None and floats doesn't compare None
+    assert saver.save_checkpoint(2, 0.5) == (0.5, 2)
+    assert saver.save_checkpoint(3, None) == (0.5, 2)
+    names = [os.path.basename(f) for f, _ in saver.checkpoint_files]
+    # History full: the ranked checkpoint stays, the oldest unranked is evicted
+    assert names == ['checkpoint-2.pth.tar', 'checkpoint-3.pth.tar', 'checkpoint-1.pth.tar']
+    assert not os.path.exists(tmp_path / 'checkpoint-0.pth.tar')
+
+
+def test_checkpoint_saver_state_round_trip(tmp_path):
+    saver = _make_saver(tmp_path, max_history=2)
+    for epoch, metric in enumerate([0.1, 0.5, 0.3]):
+        saver.save_checkpoint(epoch, metric)
+    assert saver.best_metric == 0.5 and saver.best_epoch == 1
+    assert [m for _, m in saver.checkpoint_files] == [0.5, 0.3]
+
+    # Resume in place from last, a fresh saver restores history and best tracking
+    resumed = _make_saver(tmp_path, max_history=2)
+    assert resumed.load_state_dict_from_checkpoint(str(tmp_path / 'last.pth.tar'))
+    assert resumed.best_metric == 0.5 and resumed.best_epoch == 1
+    assert resumed.checkpoint_files == saver.checkpoint_files
+
+    # A worse epoch neither overwrites model_best nor survives in a full history
+    best_mtime = os.path.getmtime(tmp_path / 'model_best.pth.tar')
+    assert resumed.save_checkpoint(3, 0.2) == (0.5, 1)
+    assert os.path.getmtime(tmp_path / 'model_best.pth.tar') == best_mtime
+    assert not os.path.exists(tmp_path / 'checkpoint-3.pth.tar')
+
+
+def test_setup_checkpoint_saver_restores_in_place(tmp_path):
+    saver = _make_saver(tmp_path)
+    saver.save_checkpoint(0, 1.0)
+    cfg = TrainConfig()
+    model = nn.Linear(2, 2)
+    optimizer = torch.optim.SGD(model.parameters(), lr=0.1)
+    restored = setup_checkpoint_saver(
+        model, optimizer, cfg, str(tmp_path), _cpu_device_env(), resume_path=str(tmp_path / 'last.pth.tar'),
+    )
+    assert restored.best_metric == 1.0 and restored.best_epoch == 0
+
+    other_dir = tmp_path / 'other'
+    other_dir.mkdir()
+    fresh = setup_checkpoint_saver(
+        model, optimizer, cfg, str(other_dir), _cpu_device_env(), resume_path=str(tmp_path / 'last.pth.tar'),
+    )
+    assert fresh.best_metric is None and not fresh.checkpoint_files
+
+
+def test_trim_summary_on_resume(tmp_path):
+    filename = str(tmp_path / 'summary.csv')
+    for epoch in range(3):
+        utils.update_summary(epoch, {'loss': 1.0}, {'top1': 0.5}, filename=filename)
+    utils.trim_summary(filename, 2)
+    utils.update_summary(2, {'loss': 1.0}, {'top1': 0.5}, filename=filename)
+    with open(filename, newline='') as f:
+        rows = list(csv.reader(f))
+    assert rows[0][0] == 'epoch'
+    assert [r[0] for r in rows[1:]] == ['0', '1', '2']
+
+
+# --- Task metadata / distillation ---
+
+def test_task_apply_keeps_device_dtype_in_sync():
+    task = SumTask().to(dtype=torch.float64)
+
+    # moves that don't specify dtype must keep the current dtype
+    for args, kwargs in [(('cpu',), {}), ((), {}), ((), {'memory_format': torch.channels_last})]:
+        assert task.to(*args, **kwargs) is task
+        assert task.dtype == next(task.parameters()).dtype == torch.float64
+
+    # dtype-only move must keep the current device
+    task.to('meta').to(torch.float32)
+    assert task.device == next(task.parameters()).device == torch.device('meta')
+    assert task.dtype == next(task.parameters()).dtype == torch.float32
+
+    # conversions that bypass .to(), directly or via a parent module
+    task.half()
+    assert task.dtype == next(task.parameters()).dtype == torch.float16
+    nn.Sequential(task).double()
+    assert task.dtype == next(task.parameters()).dtype == torch.float64
+
+
+@pytest.mark.parametrize('task_cls', [LogitDistillationTask, FeatureDistillationTask])
+def test_distillation_train_keeps_teacher_in_eval(task_cls):
+    teacher = TinyFeatureModel(hidden=6)
+    teacher.stem = nn.Sequential(teacher.stem, nn.BatchNorm1d(6), nn.Dropout(0.5))
+    task = task_cls(TinyFeatureModel(hidden=4), teacher, criterion=nn.CrossEntropyLoss(), verbose=False)
+    for mode in (True, False, True):
+        assert (task.train() if mode else task.eval()) is task
+        assert all(module.training is mode for module in task.get_trainable_module().modules())
+        assert all(not module.training for module in task.teacher.modules())
+
+
+# --- Config validation ---
+
+def test_naflex_config_rejects_incompatible_options():
+    cfg = TrainConfig()
+    cfg.naflex.naflex_loader = True
+    check_naflex_config(cfg)
+    cfg.loader.prefetcher = False
+    with pytest.raises(ValueError, match='prefetcher'):
+        check_naflex_config(cfg)
+    cfg.loader.prefetcher = True
+    cfg.device.channels_last = True
+    with pytest.raises(ValueError, match='channels_last'):
+        check_naflex_config(cfg)
+
+
+def test_resolve_ema_dtype():
+    assert resolve_ema_dtype(EMAConfig(), None) is None
+    assert resolve_ema_dtype(EMAConfig(), torch.float32) is None
+    assert resolve_ema_dtype(EMAConfig(), torch.bfloat16) is None
+    assert resolve_ema_dtype(EMAConfig(model_ema_force_fp32=True), torch.bfloat16) == torch.float32
+    assert resolve_ema_dtype(EMAConfig(), torch.float16) == torch.float32

@@ -32,7 +32,7 @@ from typing import Any, Callable, ClassVar, Dict, FrozenSet, List, Optional, Set
 import torch
 import torch.nn as nn
 
-from timm.layers import RmsNorm, get_act_layer, to_2tuple
+from timm.layers import RmsNorm, calculate_drop_path_rates, get_act_layer, to_2tuple
 from timm.models._features import FeatureInfo, feature_take_indices
 from timm.models._manipulate import checkpoint, named_apply
 from timm.models.gemma4_vit import (
@@ -189,7 +189,7 @@ class Gemma4Vit(ImageEncoder):
         )
 
         # Transformer blocks.
-        dpr = [x.item() for x in torch.linspace(0, cfg.drop_path_rate, cfg.depth)]
+        dpr = calculate_drop_path_rates(cfg.drop_path_rate, cfg.depth)
         self.blocks = nn.ModuleList([
             Gemma4Block(
                 dim=cfg.embed_dim,
@@ -312,7 +312,7 @@ class Gemma4Vit(ImageEncoder):
             self,
             x: torch.Tensor,
             position_ids: torch.Tensor,
-            padding_positions: torch.Tensor,
+            padding_positions: Optional[torch.Tensor],
             block_callback: Optional[Callable[[int, torch.Tensor], None]] = None,
             max_block_index: Optional[int] = None,
     ) -> torch.Tensor:
@@ -321,7 +321,7 @@ class Gemma4Vit(ImageEncoder):
         rope_cos, rope_sin = self.rotary_emb(x, position_ids)
 
         attn_mask: Optional[torch.Tensor] = None
-        if padding_positions.any():
+        if padding_positions is not None and padding_positions.any():
             # Column-only additive mask broadcast over heads: (B, 1, 1, N).
             attn_mask = torch.zeros(B, 1, 1, N, device=x.device, dtype=x.dtype)
             attn_mask.masked_fill_(padding_positions[:, None, None, :], float('-inf'))
@@ -343,7 +343,7 @@ class Gemma4Vit(ImageEncoder):
             self,
             x: torch.Tensor,
             position_ids: torch.Tensor,
-            padding_positions: torch.Tensor,
+            padding_positions: Optional[torch.Tensor],
     ) -> torch.Tensor:
         if self.output_pool == 'soft':
             x, _ = self.pooler(x, position_ids, padding_positions)
@@ -351,7 +351,7 @@ class Gemma4Vit(ImageEncoder):
             if self.std_bias is not None:
                 x = (x - self.std_bias) * self.std_scale
         elif self.output_pool == 'avg':
-            if padding_positions.any():
+            if padding_positions is not None and padding_positions.any():
                 x = x.masked_fill(padding_positions.unsqueeze(-1), 0.0)
                 x = x.sum(dim=1) / (~padding_positions).sum(dim=1, keepdim=True).clamp(min=1)
             else:
@@ -383,13 +383,18 @@ class Gemma4Vit(ImageEncoder):
             stop_early: bool = False,
             output_fmt: str = 'NCHW',
             intermediates_only: bool = False,
+            output_dict: bool = False,
             patch_coord: Optional[torch.Tensor] = None,
             patch_valid: Optional[torch.Tensor] = None,
-    ) -> Union[List[torch.Tensor], Tuple[torch.Tensor, List[torch.Tensor]]]:
+    ) -> Union[List[torch.Tensor], Tuple[torch.Tensor, List[torch.Tensor]], Dict[str, Any]]:
         """Block-level intermediate features (pre-pool patch tokens).
 
         ``norm`` is accepted for API symmetry but is a no-op — Gemma4 has no
         final transformer norm (the sandwich blocks norm internally).
+
+        With ``output_dict=True`` returns a dict matching the NaFlexVit intermediates contract:
+        ``image_intermediates`` (+ ``image_features`` unless ``intermediates_only``) and ``patch_valid``
+        aligned with the token sequence (all-True for dense image input).
         """
         assert output_fmt in ('NCHW', 'NLC'), 'Output format must be one of NCHW or NLC.'
         reshape = output_fmt == 'NCHW'
@@ -425,6 +430,16 @@ class Gemma4Vit(ImageEncoder):
             pW = int(position_ids[..., 0].max().item()) + 1
             pH = int(position_ids[..., 1].max().item()) + 1
             intermediates = [y.reshape(B, pH, pW, -1).permute(0, 3, 1, 2).contiguous() for y in intermediates]
+
+        if output_dict:
+            result_dict: Dict[str, Any] = {'image_intermediates': intermediates}
+            if not intermediates_only:
+                result_dict['image_features'] = x
+            if padding_positions is not None:
+                result_dict['patch_valid'] = ~padding_positions
+            else:
+                result_dict['patch_valid'] = torch.ones(x.shape[:2], dtype=torch.bool, device=x.device)
+            return result_dict
 
         if intermediates_only:
             return intermediates

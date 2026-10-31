@@ -14,9 +14,9 @@ from typing import Callable, Optional, Union
 import torch
 import torch.nn as nn
 
-from timm.layers import global_pool_nlc
 from timm.layers.create_act import get_act_layer
 from timm.layers.create_norm import get_norm_layer
+from timm.models.naflexvit import create_attention_mask, global_pool_naflex
 
 from ..arch.head import ImageHead
 
@@ -72,9 +72,11 @@ class TokenLinearHead(ImageHead):
     def pre_logits_dim(self) -> int:
         return self._in_features
 
-    def _pool(self, x: torch.Tensor) -> torch.Tensor:
-        return global_pool_nlc(
+    def _pool(self, x: torch.Tensor, patch_valid: Optional[torch.Tensor] = None) -> torch.Tensor:
+        # masked pooling over valid patches when NaFlex patch_valid is given, else standard NLC pooling
+        return global_pool_naflex(
             x,
+            patch_valid,
             pool_type=self.pool_type,
             num_prefix_tokens=self.num_prefix_tokens,
             reduce_include_prefix=self.pool_include_prefix,
@@ -89,8 +91,13 @@ class TokenLinearHead(ImageHead):
     def get_classifier(self) -> nn.Module:
         return self.fc
 
-    def forward(self, x: torch.Tensor, pre_logits: bool = False) -> torch.Tensor:
-        x = self._pool(x)
+    def forward(
+            self,
+            x: torch.Tensor,
+            pre_logits: bool = False,
+            patch_valid: Optional[torch.Tensor] = None,
+    ) -> torch.Tensor:
+        x = self._pool(x, patch_valid)
         x = self.fc_norm(x)
         x = self.head_drop(x)
         if pre_logits:
@@ -165,9 +172,11 @@ class TokenNormMlpHead(ImageHead):
     def pre_logits_dim(self) -> int:
         return self._pre_logits_dim
 
-    def _pool(self, x: torch.Tensor) -> torch.Tensor:
-        return global_pool_nlc(
+    def _pool(self, x: torch.Tensor, patch_valid: Optional[torch.Tensor] = None) -> torch.Tensor:
+        # masked pooling over valid patches when NaFlex patch_valid is given, else standard NLC pooling
+        return global_pool_naflex(
             x,
+            patch_valid,
             pool_type=self.pool_type,
             num_prefix_tokens=self.num_prefix_tokens,
             reduce_include_prefix=self.pool_include_prefix,
@@ -182,8 +191,13 @@ class TokenNormMlpHead(ImageHead):
     def get_classifier(self) -> nn.Module:
         return self.fc
 
-    def forward(self, x: torch.Tensor, pre_logits: bool = False) -> torch.Tensor:
-        x = self._pool(x)
+    def forward(
+            self,
+            x: torch.Tensor,
+            pre_logits: bool = False,
+            patch_valid: Optional[torch.Tensor] = None,
+    ) -> torch.Tensor:
+        x = self._pool(x, patch_valid)
         x = self.norm(x)
         x = self.pre_logits(x)
         x = self.drop(x)
@@ -249,7 +263,13 @@ class TokenSelectHead(ImageHead):
     def get_classifier(self) -> nn.Module:
         return self.fc
 
-    def forward(self, x: torch.Tensor, pre_logits: bool = False) -> torch.Tensor:
+    def forward(
+            self,
+            x: torch.Tensor,
+            pre_logits: bool = False,
+            patch_valid: Optional[torch.Tensor] = None,
+    ) -> torch.Tensor:
+        # patch_valid unused, the selected prefix token is always valid
         x = x[:, self.token_index]
         x = self.fc_norm(x)
         x = self.head_drop(x)
@@ -317,10 +337,26 @@ class TokenAttentionHead(ImageHead):
     def get_classifier(self) -> nn.Module:
         return self.fc
 
-    def forward(self, x: torch.Tensor, pre_logits: bool = False) -> torch.Tensor:
+    def forward(
+            self,
+            x: torch.Tensor,
+            pre_logits: bool = False,
+            patch_valid: Optional[torch.Tensor] = None,
+    ) -> torch.Tensor:
+        if patch_valid is not None:
+            # key-only mask so the pool queries ignore NaFlex padding tokens
+            attn_mask = create_attention_mask(
+                patch_valid,
+                num_prefix_tokens=self.num_prefix_tokens if self.pool_include_prefix else 0,
+                symmetric=False,
+                q_len=1,
+                dtype=x.dtype,
+            )
+        else:
+            attn_mask = None
         if not self.pool_include_prefix:
             x = x[:, self.num_prefix_tokens:]
-        x = self.attn_pool(x)
+        x = self.attn_pool(x) if attn_mask is None else self.attn_pool(x, attn_mask=attn_mask)
         x = self.fc_norm(x)
         x = self.head_drop(x)
         if pre_logits:

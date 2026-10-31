@@ -103,11 +103,15 @@ class EvaCfg(ConfigMixin):
     # Position embeddings
     use_abs_pos_emb: bool = True
     use_rot_pos_emb: bool = False
-    rope_type: Optional[str] = 'cat'  # 'cat' | 'mixed' | 'dinov3' | etc.
+    rope_type: Optional[str] = 'cat'  # 'cat' | 'mixed' | 'dinov3' | 'mrope'
     rope_grid_offset: float = 0.0
     rope_grid_indexing: str = 'ij'
     rope_temperature: float = 10000.0
     rope_rotate_half: bool = False
+    rope_shift_coords: Optional[float] = None  # train-time coord shift in [-s, s], in rope grid units
+    rope_jitter_coords: Optional[float] = None  # train-time per-axis log-uniform scale in [1/J, J]
+    rope_rescale_coords: Optional[float] = None  # train-time shared log-uniform scale in [1/R, R]
+    rope_mrope_section: Optional[Tuple[int, int, int]] = None  # (T, H, W) freq split for 'mrope', None -> default
     ref_feat_shape: Optional[Union[Tuple[int, int], int]] = None
 
     # Norm placement
@@ -132,6 +136,8 @@ class EvaCfg(ConfigMixin):
             self.img_size = tuple(self.img_size)
         if isinstance(self.ref_feat_shape, list):
             self.ref_feat_shape = tuple(self.ref_feat_shape)
+        if isinstance(self.rope_mrope_section, list):
+            self.rope_mrope_section = tuple(self.rope_mrope_section)
 
 
 def _resolve_norm_layer(cfg: EvaCfg) -> Callable:
@@ -240,6 +246,7 @@ class Eva(ImageEncoder):
 
         # ROPE
         self.rope_mixed = False
+        rope_rotate_half = cfg.rope_rotate_half or cfg.rope_type == 'mrope'  # MRoPE requires half rotation
         if cfg.use_rot_pos_emb:
             ref_feat_shape = to_2tuple(cfg.ref_feat_shape) if cfg.ref_feat_shape is not None else None
             rope_kwargs: Dict[str, Any] = dict(
@@ -248,6 +255,10 @@ class Eva(ImageEncoder):
                 feat_shape=None if cfg.dynamic_img_size else self.patch_embed.grid_size,
                 temperature=cfg.rope_temperature,
                 grid_indexing=cfg.rope_grid_indexing,
+                rotate_half=rope_rotate_half,
+                shift_coords=cfg.rope_shift_coords,
+                jitter_coords=cfg.rope_jitter_coords,
+                rescale_coords=cfg.rope_rescale_coords,
                 **dd,
             )
             if cfg.rope_type == 'mixed':
@@ -261,6 +272,10 @@ class Eva(ImageEncoder):
                         ref_feat_shape=ref_feat_shape,
                     )
                 )
+            elif cfg.rope_type == 'dinov3':
+                rope_kwargs.update(dict(grid_offset=cfg.rope_grid_offset))
+            elif cfg.rope_type == 'mrope' and cfg.rope_mrope_section is not None:
+                rope_kwargs.update(dict(mrope_section=cfg.rope_mrope_section))
             self.rope = create_rope_embed(rope_type=cfg.rope_type, **rope_kwargs)
         else:
             self.rope = None
@@ -282,7 +297,7 @@ class Eva(ImageEncoder):
                 scale_mlp=cfg.scale_mlp,
                 scale_attn_inner=cfg.scale_attn_inner,
                 attn_type=cfg.attn_type,
-                rotate_half=cfg.rope_rotate_half,
+                rotate_half=rope_rotate_half,
                 num_prefix_tokens=self.num_prefix_tokens,
                 proj_drop=cfg.proj_drop_rate,
                 attn_drop=cfg.attn_drop_rate,
@@ -346,7 +361,7 @@ class Eva(ImageEncoder):
 
     @torch.jit.ignore
     def no_weight_decay(self) -> Set[str]:
-        nwd = {'pos_embed', 'cls_token'}
+        nwd = {'pos_embed', 'cls_token', 'reg_token'}
         if self.rope is not None and hasattr(self.rope, 'no_weight_decay'):
             nwd.update(f'rope.{p}' for p in self.rope.no_weight_decay())
         return nwd
@@ -358,7 +373,7 @@ class Eva(ImageEncoder):
     @torch.jit.ignore
     def group_matcher(self, coarse: bool = False) -> Dict[str, Any]:
         return dict(
-            stem=r'^cls_token|pos_embed|patch_embed',
+            stem=r'^cls_token|reg_token|pos_embed|patch_embed|norm_pre',
             blocks=[(r'^blocks\.(\d+)', None), (r'^norm', (99999,))],
         )
 
@@ -372,7 +387,7 @@ class Eva(ImageEncoder):
         if self.pos_embed is not None:
             num_prefix_tokens = 0 if self.no_embed_class else self.num_prefix_tokens
             num_new_tokens = self.patch_embed.num_patches + num_prefix_tokens
-            if num_new_tokens != self.pos_embed.shape[1]:
+            if num_new_tokens != self.pos_embed.shape[1] or self.patch_embed.grid_size != prev_grid_size:
                 self.pos_embed = nn.Parameter(
                     resample_abs_pos_embed(
                         self.pos_embed,
@@ -380,9 +395,10 @@ class Eva(ImageEncoder):
                         old_size=prev_grid_size,
                         num_prefix_tokens=num_prefix_tokens,
                         verbose=True,
-                    )
+                    ),
+                    requires_grad=self.pos_embed.requires_grad,
                 )
-        if self.rope is not None:
+        if self.rope is not None and hasattr(self.rope, 'update_feat_shape'):
             self.rope.update_feat_shape(self.patch_embed.grid_size)
 
     # ------------------------------------------------------------------
@@ -406,7 +422,13 @@ class Eva(ImageEncoder):
             rot_pos_embed = self.rope.get_embed(shape=(H, W)) if self.rope is not None else None
         else:
             pos_embed = self.pos_embed
-            rot_pos_embed = self.rope.get_embed() if self.rope is not None else None
+            if self.rope is None:
+                rot_pos_embed = None
+            elif hasattr(self.rope, 'feat_shape'):
+                rot_pos_embed = self.rope.get_embed()
+            else:
+                # RoPE modules without a feat_shape (e.g. MRoPE) need an explicit grid shape
+                rot_pos_embed = self.rope.get_embed(shape=self.patch_embed.grid_size)
 
         to_cat = []
         if self.cls_token is not None:

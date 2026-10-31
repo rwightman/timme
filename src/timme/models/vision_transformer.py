@@ -311,12 +311,12 @@ class VisionTransformer(ImageEncoder):
 
     @torch.jit.ignore
     def no_weight_decay(self) -> Set[str]:
-        return {'pos_embed', 'cls_token', 'dist_token'}
+        return {'pos_embed', 'cls_token', 'reg_token', 'dist_token'}
 
     @torch.jit.ignore
     def group_matcher(self, coarse: bool = False) -> Dict[str, Any]:
         return dict(
-            stem=r'^cls_token|pos_embed|patch_embed',
+            stem=r'^cls_token|reg_token|pos_embed|patch_embed|norm_pre',
             blocks=[(r'^blocks\.(\d+)', None), (r'^norm', (99999,))],
         )
 
@@ -336,7 +336,7 @@ class VisionTransformer(ImageEncoder):
         if self.pos_embed is not None:
             num_prefix_tokens = 0 if self.no_embed_class else self.num_prefix_tokens
             num_new_tokens = self.patch_embed.num_patches + num_prefix_tokens
-            if num_new_tokens != self.pos_embed.shape[1]:
+            if num_new_tokens != self.pos_embed.shape[1] or self.patch_embed.grid_size != prev_grid_size:
                 self.pos_embed = nn.Parameter(
                     resample_abs_pos_embed(
                         self.pos_embed,
@@ -344,7 +344,8 @@ class VisionTransformer(ImageEncoder):
                         old_size=prev_grid_size,
                         num_prefix_tokens=num_prefix_tokens,
                         verbose=True,
-                    )
+                    ),
+                    requires_grad=self.pos_embed.requires_grad,
                 )
 
     def _pos_embed(self, x: torch.Tensor) -> torch.Tensor:

@@ -90,6 +90,7 @@ class NaFlexVitCfg(ConfigMixin):
     scale_mlp_norm: bool = False
 
     # Attention
+    num_kv_heads: Optional[Union[int, Tuple[int, ...]]] = None  # scalar or per-block KV heads (EVA blocks)
     qkv_bias: bool = True
     qk_norm: bool = False
     proj_bias: bool = True
@@ -155,8 +156,11 @@ class NaFlexVitCfg(ConfigMixin):
 
     # EVA-style block support
     attn_type: str = 'standard'
+    attn_gated: bool = False  # sigmoid output gate in attention (EVA blocks)
     swiglu_mlp: bool = False
+    swiglu_align_to: int = 0  # round SwiGLU hidden width up to this multiple, 0 disables
     qkv_fused: bool = True
+    attn_only_layer_scale: bool = False  # apply LayerScale to the attention branch only
 
     # Variable patch size
     enable_patch_interpolator: bool = False
@@ -170,6 +174,8 @@ class NaFlexVitCfg(ConfigMixin):
             self.pos_embed_grid_size = tuple(self.pos_embed_grid_size)
         if isinstance(self.rope_ref_feat_shape, list):
             self.rope_ref_feat_shape = tuple(self.rope_ref_feat_shape)
+        if isinstance(self.num_kv_heads, list):
+            self.num_kv_heads = tuple(self.num_kv_heads)
 
 
 # ======================================================================
@@ -207,11 +213,12 @@ class NaFlexVit(ImageEncoder):
         assert cfg.global_pool in ('', 'avg', 'avgmax', 'max', 'token', 'map')
         assert cfg.class_token or cfg.global_pool != 'token'
         assert cfg.pos_embed in ('', 'none', 'learned', 'factorized')
+        if cfg.num_kv_heads is not None and not isinstance(cfg.num_kv_heads, int):
+            assert len(cfg.num_kv_heads) == cfg.depth, 'num_kv_heads sequence must have one entry per block'
 
         norm_layer = get_norm_layer(cfg.norm_layer) or LayerNorm
         embed_norm_layer = get_norm_layer(cfg.embed_norm_layer)
         act_layer = get_act_layer(cfg.act_layer) or nn.GELU
-        block_fn = _timm1_get_block_fn(cfg)
         mlp_layer = cfg.mlp_layer or Mlp
 
         self.cfg = cfg
@@ -302,7 +309,7 @@ class NaFlexVit(ImageEncoder):
         # Transformer blocks
         dpr = calculate_drop_path_rates(cfg.drop_path_rate, cfg.depth)
         self.blocks = nn.Sequential(*[
-            block_fn(
+            _timm1_get_block_fn(cfg, i)(
                 dim=cfg.embed_dim,
                 num_heads=cfg.num_heads,
                 mlp_ratio=cfg.mlp_ratio,
@@ -386,7 +393,7 @@ class NaFlexVit(ImageEncoder):
     def no_weight_decay(self):
         skip = {'embeds.pos_embed', 'embeds.cls_token', 'embeds.reg_token'}
         if self.rope is not None and hasattr(self.rope, 'no_weight_decay'):
-            skip.update(self.rope.no_weight_decay())
+            skip.update(f'rope.{p}' for p in self.rope.no_weight_decay())
         return skip
 
     @torch.jit.ignore
@@ -437,13 +444,13 @@ class NaFlexVit(ImageEncoder):
                 unique_sizes,
                 B,
                 seq_len,
-                x.dtype,
                 x.device,
+                x.dtype,
             )
 
         rope_embeds = torch.zeros(B, seq_len, self.rope.dim * 2, dtype=x.dtype, device=x.device)
         if hasattr(self.rope, 'get_batch_embeds'):
-            unique_embeds = self.rope.get_batch_embeds(unique_sizes)
+            unique_embeds = self.rope.get_batch_embeds(unique_sizes, dtype=x.dtype)
             for grid_size, embed, batch_indices in zip(unique_sizes, unique_embeds, size_to_indices.values()):
                 h, w = grid_size
                 actual_len = h * w
@@ -451,7 +458,7 @@ class NaFlexVit(ImageEncoder):
                     rope_embeds[bi, :actual_len] = embed[:actual_len]
         else:
             for grid_size, batch_indices in size_to_indices.items():
-                rope_embed = self.rope.get_embed(shape=grid_size)
+                rope_embed = self.rope.get_embed(shape=grid_size, dtype=x.dtype)
                 h, w = grid_size
                 actual_len = h * w
                 rope_embeds[batch_indices, :actual_len] = rope_embed[:actual_len]
@@ -588,20 +595,41 @@ class NaFlexVit(ImageEncoder):
             patch_valid: Optional[torch.Tensor] = None,
             attn_mask: Optional[torch.Tensor] = None,
     ) -> Union[List[torch.Tensor], Tuple[torch.Tensor, List[torch.Tensor]], Dict[str, Any]]:
-        """Intermediate-feature extraction with optional NaFlex inputs."""
+        """Intermediate-feature extraction with optional NaFlex inputs.
+
+        NaFlex inputs (a dict, or pre-patchified patches with ``patch_coord``) support NLC output only, since
+        per-sample grids vary and a single spatial reshape is undefined. With ``output_dict=True`` the result
+        also carries ``patch_valid`` aligned with the spatial intermediates so consumers can mask padding or
+        scatter tokens via ``patch_coord``.
+        """
         assert output_fmt in ('NCHW', 'NLC'), 'Output format must be one of NCHW or NLC.'
         reshape = output_fmt == 'NCHW'
         intermediates: List[torch.Tensor] = []
         take_indices, max_index = feature_take_indices(len(self.blocks), indices)
         if isinstance(x, Dict):
             patch_coord = x['patch_coord']
-            patch_valid = x['patch_valid']
-            patches = x['patches']
-            assert False, 'WIP, patch dict input not yet supported on intermediates path'
+            patch_valid = x.get('patch_valid', patch_valid)
+            attn_mask = x.get('attn_mask', attn_mask)
+            x = x['patches']
+
+        H = W = None
+        if patch_coord is not None:
+            if reshape:
+                raise ValueError(
+                    'output_fmt="NCHW" is not supported for NaFlex inputs, use "NLC". '
+                    'Per-sample grids vary; reconstruct spatial maps downstream via patch_coord.'
+                )
+            if not output_dict and self.training and self.patch_drop is not None:
+                # Patch dropout gathers the token sequence, so the input patch_valid no longer aligns with the
+                # returned tokens. The gathered mask is only surfaced in dict output mode.
+                raise ValueError(
+                    'NaFlex forward_intermediates with active patch dropout requires '
+                    'output_dict=True to return the gathered patch_valid.'
+                )
         else:
-            patches = x
             height, width = x.shape[-2:]
             H, W = self.embeds.dynamic_feat_size((height, width))
+        patches = x
 
         embeds = self._forward_embeds(
             patches,
@@ -613,6 +641,8 @@ class NaFlexVit(ImageEncoder):
         rope_embeds = embeds.get('rope_embeds', None)
         keep_indices = embeds.get('keep_indices', None)
         attn_mask = embeds.get('attn_mask', None)
+        # validity aligned with the token sequence (gathered through patch dropout)
+        patch_valid = embeds.get('patch_valid', patch_valid)
 
         if torch.jit.is_scripting() or not stop_early:
             blocks = self.blocks
@@ -621,7 +651,7 @@ class NaFlexVit(ImageEncoder):
 
         do_checkpointing = self.grad_checkpointing and not torch.jit.is_scripting()
         if self.rope_is_mixed and rope_embeds is not None:
-            for i, (blk, rope_embed) in enumerate(zip(self.blocks, rope_embeds)):
+            for i, (blk, rope_embed) in enumerate(zip(blocks, rope_embeds)):
                 if self.training and self.patch_drop is not None and keep_indices is not None:
                     rope_embed = apply_keep_indices_nlc(
                         x,
@@ -663,6 +693,9 @@ class NaFlexVit(ImageEncoder):
             result_dict: Dict[str, Any] = {'image_intermediates': intermediates}
             if prefix_tokens is not None and return_prefix_tokens:
                 result_dict['image_intermediates_prefix'] = prefix_tokens
+            if patch_valid is not None:
+                # NaFlex mode: patch-only validity aligned with the spatial intermediates (padding excluded)
+                result_dict['patch_valid'] = patch_valid
             if not intermediates_only:
                 result_dict['image_features'] = self.norm(x)
             return result_dict
@@ -673,6 +706,17 @@ class NaFlexVit(ImageEncoder):
         if intermediates_only:
             return intermediates
         return self.norm(x), intermediates
+
+    def prune_intermediate_layers(
+            self,
+            indices: Union[int, List[int]] = 1,
+            prune_norm: bool = False,
+    ) -> List[int]:
+        take_indices, max_index = feature_take_indices(len(self.blocks), indices)
+        self.blocks = self.blocks[:max_index + 1]
+        if prune_norm:
+            self.norm = nn.Identity()
+        return take_indices
 
     def forward(
             self,
@@ -822,6 +866,7 @@ NAFLEXVIT_CFGS: Dict[str, NaFlexVitCfg] = {
         num_heads=12,
         act_layer='gelu_tanh',
         global_pool='map',
+        pos_embed_interp_mode='bilinear',
     ),
     'naflexvit_so400m_patch16_siglip': NaFlexVitCfg(
         patch_size=16,
@@ -831,6 +876,7 @@ NAFLEXVIT_CFGS: Dict[str, NaFlexVitCfg] = {
         mlp_ratio=3.7362,
         act_layer='gelu_tanh',
         global_pool='map',
+        pos_embed_interp_mode='bilinear',
     ),
 }
 

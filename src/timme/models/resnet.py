@@ -278,7 +278,11 @@ class ResNet(ImageEncoder):
             layer_names = layer_names[:max_index]
         for n in layer_names:
             feat_idx += 1
-            x = getattr(self, n)(x)
+            layer = getattr(self, n)
+            if self.grad_checkpointing and not torch.jit.is_scripting():
+                x = checkpoint_seq(layer, x)  # per block, as _forward_features
+            else:
+                x = layer(x)
             if feat_idx in take_indices:
                 intermediates.append(x)
 
@@ -294,7 +298,12 @@ class ResNet(ImageEncoder):
         take_indices, max_index = feature_take_indices(5, indices)
         layer_names = ('layer1', 'layer2', 'layer3', 'layer4')
         for n in layer_names[max_index:]:
-            setattr(self, n, nn.Identity())
+            setattr(self, n, nn.Sequential())  # empty, not Identity, so (flattened) checkpoint_seq can iterate it
+        if max_index == 0:
+            self.maxpool = nn.Identity()  # follows the stem feature, may have params (conv pool)
+        if max_index < 4:
+            # features now end at the last kept tap
+            self.traits.output_dim = self.feature_info[max_index]['num_chs']
         return take_indices
 
 

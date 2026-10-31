@@ -70,11 +70,13 @@ from .model import (
     create_train_model,
     get_model_num_classes,
     get_naflex_patch_size,
+    resolve_ema_dtype,
     setup_model_ema,
 )
 
 # Data loading
 from .data import (
+    check_naflex_config,
     create_eval_dataset,
     create_eval_loader,
     create_multiview_eval_loader,
@@ -135,9 +137,11 @@ __all__ = [
     # Model
     'create_train_model',
     'setup_model_ema',
+    'resolve_ema_dtype',
     'get_model_num_classes',
     'get_naflex_patch_size',
     # Data
+    'check_naflex_config',
     'create_train_dataset',
     'create_eval_dataset',
     'create_train_loader',

@@ -211,7 +211,10 @@ class Levit(ImageEncoder):
     def group_matcher(self, coarse: bool = False) -> Dict[str, Any]:
         return dict(
             stem=r'^stem',
-            blocks=[(r'^stages\.(\d+)', None)],
+            blocks=r'^stages\.(\d+)' if coarse else [
+                (r'^stages\.(\d+)\.downsample', (0,)),
+                (r'^stages\.(\d+)\.blocks\.(\d+)', None),
+            ],
         )
 
     @torch.jit.ignore
@@ -278,6 +281,9 @@ class Levit(ImageEncoder):
             prune_norm: bool = False,
     ) -> List[int]:
         take_indices, max_index = feature_take_indices(len(self.stages), indices)
+        if max_index < len(self.stages) - 1:
+            # features now end at the last kept tap
+            self.traits.output_dim = self.feature_info[max_index]['num_chs']
         self.stages = self.stages[:max_index + 1]
         return take_indices
 

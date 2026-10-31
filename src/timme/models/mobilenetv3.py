@@ -237,9 +237,18 @@ class MobileNetV3(ImageEncoder):
     ) -> List[int]:
         if extra_blocks:
             take_indices, max_index = feature_take_indices(len(self.blocks) + 1, indices)
+            # idx 0 is the stem
+            num_chs = (
+                self.blocks[max_index - 1][-1].feature_info('bottleneck')['num_chs'] if max_index
+                else self.conv_stem.out_channels
+            )
         else:
             take_indices, max_index = feature_take_indices(len(self.stage_ends), indices)
+            num_chs = self.feature_info[max_index]['num_chs']
             max_index = self.stage_ends[max_index]
+        if max_index < len(self.blocks):
+            # features now end at the last kept tap
+            self.traits.output_dim = num_chs
         self.blocks = self.blocks[:max_index]
         return take_indices
 
