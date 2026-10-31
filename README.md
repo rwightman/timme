@@ -182,6 +182,12 @@ timm pretrained weights:
 | LeViT        | `levit_128/192/256/384`, conv-mode variants                             |
 | NaFlexViT    | `naflexvit_base/so150m2/so400m_patch16_*` (gap, par_gap, map, siglip)   |
 | EVA / EVA02  | `eva_giant_patch14_*`, `eva02_*`, CLIP, DINOv3 ViT variants             |
+| Gemma4 ViT   | `gemma4_vit_167m`, Gemma 4 vision tower                                 |
+| Qwen3 ViT    | `qwen3_vit_88m/306m/416m`, Qwen3-VL / 3.5 vision towers                 |
+| DeepSeek ViT | `deepseek_vit_412m`, DeepSeek-V4 vision tower                           |
+| CSPNeXt      | `cspnext_tiny/s/m/l/x` (RTMDet backbone)                                |
+| PP-LCNetV2   | `lcnetv2_small/base/large`                                              |
+| iFormer      | `iformer_t/s/m/l/l2/h`, distilled `iformer_*_distilled`                 |
 
 9 canonical heads cover the head-side variability (5 spatial for CNNs, 4 token for transformers). See [ARCHITECTURE.md](ARCHITECTURE.md).
 

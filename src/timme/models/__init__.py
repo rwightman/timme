@@ -29,6 +29,11 @@ from .levit import LevitCfg, LEVIT_CFGS
 from .naflexvit import NaFlexVitCfg, NAFLEXVIT_CFGS
 from .eva import EvaCfg, EVA_CFGS
 from .gemma4_vit import Gemma4VitCfg, GEMMA4_CFGS
+from .qwen3_vit import Qwen3VitCfg, QWEN3_CFGS
+from .deepseek_vit import DeepseekVitCfg, DEEPSEEK_CFGS
+from .cspnext import CspNextCfg, CSPNEXT_CFGS
+from .lcnetv2 import LCNetV2Cfg, LCNETV2_CFGS
+from .iformer import IFormerCfg, IFORMER_CFGS
 from . import deit  # noqa: F401  (registers; no separate cfg dataclass — reuses VisionTransformerCfg)
 
 __all__ = [
@@ -55,4 +60,14 @@ __all__ = [
     'EVA_CFGS',
     'Gemma4VitCfg',
     'GEMMA4_CFGS',
+    'Qwen3VitCfg',
+    'QWEN3_CFGS',
+    'DeepseekVitCfg',
+    'DEEPSEEK_CFGS',
+    'CspNextCfg',
+    'CSPNEXT_CFGS',
+    'LCNetV2Cfg',
+    'LCNETV2_CFGS',
+    'IFormerCfg',
+    'IFORMER_CFGS',
 ]

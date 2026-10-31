@@ -23,7 +23,12 @@ src/timme/
 │   ├── levit.py               # LevitCfg + Levit + LEVIT_CFGS + builders
 │   ├── naflexvit.py           # NaFlexVitCfg + NaFlexVit + NAFLEXVIT_CFGS + builders
 │   ├── eva.py                 # EvaCfg + Eva + EVA_CFGS + builders (EVA / EVA02 / RoPE-ViT)
-│   └── gemma4_vit.py          # Gemma4VitCfg + Gemma4Vit + GEMMA4_CFGS + builders (Gemma4 vision tower)
+│   ├── gemma4_vit.py          # Gemma4VitCfg + Gemma4Vit + GEMMA4_CFGS + builders (Gemma4 vision tower)
+│   ├── qwen3_vit.py           # Qwen3VitCfg + Qwen3Vit + QWEN3_CFGS + builders (Qwen3-VL / 3.5 / 3.8 vision tower)
+│   ├── deepseek_vit.py        # DeepseekVitCfg + DeepseekVit + DEEPSEEK_CFGS + builders (DeepSeek-V4 vision tower)
+│   ├── cspnext.py             # CspNextCfg + CspNext + CSPNEXT_CFGS + builders (RTMDet backbone)
+│   ├── lcnetv2.py             # LCNetV2Cfg + LCNetV2 + LCNETV2_CFGS + builders (PP-LCNetV2)
+│   └── iformer.py             # IFormerCfg + IFormer + IFORMER_CFGS + builders (distilled via LevitNormLinearHead)
 ├── heads/                     # 9 canonical classification heads
 │   ├── __init__.py
 │   ├── spatial.py             # 5 NCHW heads
