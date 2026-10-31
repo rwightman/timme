@@ -75,8 +75,10 @@ class EvaCfg(ConfigMixin):
     mlp_ratio: float = 4.0
 
     # Attention / MLP variants
+    num_kv_heads: Optional[Union[int, Tuple[int, ...]]] = None  # scalar or per-block GQA kv heads (attn_type='rope')
     qkv_bias: bool = True
     qkv_fused: bool = True
+    qk_norm: bool = False
     swiglu_mlp: bool = False
     swiglu_align_to: int = 0
     scale_mlp: bool = False
@@ -94,6 +96,7 @@ class EvaCfg(ConfigMixin):
     norm_layer: str = 'layernorm'
     norm_eps: Optional[float] = None
     init_values: Optional[float] = None
+    attn_only_layer_scale: bool = False  # LayerScale on the attention branch only (Sapiens2)
 
     # Tokens
     class_token: bool = True
@@ -138,6 +141,8 @@ class EvaCfg(ConfigMixin):
             self.ref_feat_shape = tuple(self.ref_feat_shape)
         if isinstance(self.rope_mrope_section, list):
             self.rope_mrope_section = tuple(self.rope_mrope_section)
+        if isinstance(self.num_kv_heads, list):
+            self.num_kv_heads = tuple(self.num_kv_heads)
 
 
 def _resolve_norm_layer(cfg: EvaCfg) -> Callable:
@@ -283,8 +288,28 @@ class Eva(ImageEncoder):
         # Norms / blocks
         self.norm_pre = norm_layer(cfg.embed_dim, **dd) if activate_pre_norm else nn.Identity()
 
+        # per-block kv heads (grouped-query attention), None -> standard MHA in every block
+        num_kv_heads = cfg.num_kv_heads
+        if num_kv_heads is None or isinstance(num_kv_heads, int):
+            num_kv_heads = (num_kv_heads,) * cfg.depth
+        assert len(num_kv_heads) == cfg.depth, 'num_kv_heads sequence must have one entry per block'
+
         dpr = calculate_drop_path_rates(cfg.drop_path_rate, cfg.depth)
         block_fn = EvaBlockPostNorm if cfg.use_post_norm else EvaBlock
+        if cfg.use_post_norm:
+            # these options are only implemented for the pre-norm block, fail loudly instead of ignoring them
+            assert not cfg.qk_norm and not cfg.attn_only_layer_scale and all(h is None for h in num_kv_heads), \
+                'qk_norm, num_kv_heads and attn_only_layer_scale are not supported with use_post_norm'
+
+        def _block_kwargs(i: int) -> Dict[str, Any]:
+            if cfg.use_post_norm:
+                return {}
+            return dict(
+                qk_norm=cfg.qk_norm,
+                attn_only_layer_scale=cfg.attn_only_layer_scale,
+                num_kv_heads=num_kv_heads[i],
+            )
+
         self.blocks = nn.ModuleList([
             block_fn(
                 dim=cfg.embed_dim,
@@ -304,6 +329,7 @@ class Eva(ImageEncoder):
                 drop_path=dpr[i],
                 norm_layer=norm_layer,
                 init_values=cfg.init_values,
+                **_block_kwargs(i),
                 **dd,
             )
             for i in range(cfg.depth)
@@ -612,6 +638,75 @@ EVA_WEIGHT_LAYOUT = WeightLayout(
 # ======================================================================
 # Variant configs
 # ======================================================================
+
+def _lingbot_cfg(**kwargs) -> EvaCfg:
+    """LingBot-Vision base cfg (DINOv3-style RoPE, 4 registers, CLS-token pooling)."""
+    cfg = dict(
+        img_size=512,
+        patch_size=16,
+        dynamic_img_size=True,
+        qkv_bias=True,
+        init_values=1.0e-5,
+        use_abs_pos_emb=False,
+        use_rot_pos_emb=True,
+        rope_type='dinov3',
+        rope_temperature=100,
+        rope_rotate_half=True,
+        num_reg_tokens=4,
+        global_pool='token',
+        use_fc_norm=False,
+        norm_eps=1.0e-5,
+    )
+    cfg.update(kwargs)
+    return EvaCfg(**cfg)
+
+
+def _sapiens2_cfg(
+        embed_dim: int,
+        depth: int,
+        num_heads: int,
+        num_kv_heads: int,
+        num_full_attn_blocks: int = 8,
+) -> EvaCfg:
+    """Sapiens2 cfg.
+
+    Grouped-query attention is used in the middle of the network only, the first and last ``num_full_attn_blocks``
+    blocks keep full multi-head attention. Models with depth <= 2 * num_full_attn_blocks have no GQA blocks.
+    """
+    kv_heads = tuple(
+        num_heads if (i < num_full_attn_blocks or i >= depth - num_full_attn_blocks) else num_kv_heads
+        for i in range(depth)
+    )
+    return EvaCfg(
+        img_size=(1024, 768),
+        patch_size=16,
+        dynamic_img_size=True,
+        embed_dim=embed_dim,
+        depth=depth,
+        num_heads=num_heads,
+        num_kv_heads=kv_heads,
+        attn_type='rope',
+        qkv_fused=False,
+        qkv_bias=True,
+        qk_norm=True,
+        swiglu_mlp=True,
+        mlp_ratio=4.0,
+        init_values=1.0,
+        attn_only_layer_scale=True,
+        rope_type='dinov3',
+        rope_temperature=100,
+        rope_rotate_half=True,
+        rope_rescale_coords=2.0,  # train-time coordinate aug used upstream, no effect at eval
+        use_rot_pos_emb=True,
+        use_abs_pos_emb=False,
+        class_token=True,
+        num_reg_tokens=8,
+        global_pool='token',
+        use_fc_norm=False,
+        norm_layer='rmsnorm',
+        norm_eps=1e-6,
+    )
+
 
 EVA_CFGS: Dict[str, EvaCfg] = {
     # EVA giant — abs pos embed, avg pool, no swiglu
@@ -986,6 +1081,25 @@ EVA_CFGS: Dict[str, EvaCfg] = {
         use_fc_norm=False,
         norm_eps=1.0e-5,
     ),
+    # LingBot-Vision (DINOv3-style RoPE ViT), CLS-token pooling by default to match upstream
+    'vit_small_patch16_lingbot': _lingbot_cfg(embed_dim=384, depth=12, num_heads=6),
+    'vit_base_patch16_lingbot': _lingbot_cfg(embed_dim=768, depth=12, num_heads=12),
+    'vit_large_patch16_lingbot': _lingbot_cfg(embed_dim=1024, depth=24, num_heads=16),
+    'vit_giant_patch16_lingbot': _lingbot_cfg(
+        embed_dim=1536,
+        depth=40,
+        num_heads=24,
+        qkv_bias=False,
+        mlp_ratio=4 * 2 / 3,
+        swiglu_mlp=True,
+        swiglu_align_to=8,
+    ),
+    # Sapiens2 (human-centric ViT), GQA in the middle blocks, attention-only LayerScale, 1024x768 portrait input
+    'vit_base_patch16_sapiens2': _sapiens2_cfg(embed_dim=768, depth=12, num_heads=12, num_kv_heads=6),
+    'vit_large_patch16_sapiens2': _sapiens2_cfg(embed_dim=1024, depth=24, num_heads=16, num_kv_heads=8),
+    'vit_huge_patch16_sapiens2': _sapiens2_cfg(embed_dim=1280, depth=32, num_heads=16, num_kv_heads=8),
+    'vit_giant_patch16_sapiens2': _sapiens2_cfg(embed_dim=1536, depth=40, num_heads=24, num_kv_heads=12),
+    'vit_5b_patch16_sapiens2': _sapiens2_cfg(embed_dim=2432, depth=56, num_heads=32, num_kv_heads=16),
 }
 
 

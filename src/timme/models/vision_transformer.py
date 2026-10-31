@@ -91,6 +91,10 @@ class VisionTransformerCfg(ConfigMixin):
     no_embed_class: bool = False
     pos_embed: str = 'learn'
     pool_include_prefix: bool = False
+    # Pretrained pos / patch embed resampling at checkpoint load (when the checkpoint grid differs)
+    pos_embed_interp_mode: str = 'bicubic'
+    pos_embed_antialias: bool = True
+    pos_embed_align_corners: Optional[bool] = None
 
     # Regularization (encoder-local drops only, NOT classifier drop_rate)
     pos_drop_rate: float = 0.0
@@ -519,6 +523,20 @@ VIT_WEIGHT_LAYOUT = WeightLayout(
 # (resolution baked into the name; img_size on the cfg matches).
 # ======================================================================
 
+def _radio_cfg(**kwargs) -> VisionTransformerCfg:
+    """C-RADIO ViT base cfg (512px, no embed class, no final norm, bilinear pos embed resample at load)."""
+    return VisionTransformerCfg(
+        img_size=512,
+        patch_size=16,
+        no_embed_class=True,
+        final_norm=False,
+        pos_embed_interp_mode='bilinear',
+        pos_embed_antialias=False,
+        pos_embed_align_corners=kwargs.pop('pos_embed_align_corners', False),
+        **kwargs,
+    )
+
+
 VIT_CFGS = {
     'vit_tiny_patch16_224': VisionTransformerCfg(
         patch_size=16,
@@ -629,6 +647,49 @@ VIT_CFGS = {
         no_embed_class=True,
         mlp_layer='SwiGLUPacked',
         act_layer='silu',
+    ),
+    # NVIDIA C-RADIOv3 / v4 backbones. RADIO's 128x128 pos embed grid is resampled (bilinear, no antialias) to the
+    # model's fixed grid at weight load, use naflexvit_*_radio_* for RADIO's exact behaviour at all resolutions.
+    'vit_base_patch16_radio_v3': _radio_cfg(
+        embed_dim=768,
+        depth=12,
+        num_heads=12,
+        init_values=1e-5,
+        reg_tokens=7,
+        pos_embed_align_corners=True,
+    ),
+    'vit_large_patch16_radio_v3': _radio_cfg(
+        embed_dim=1024,
+        depth=24,
+        num_heads=16,
+        init_values=1e-5,
+        reg_tokens=7,
+    ),
+    'vit_huge_patch16_radio_v3': _radio_cfg(
+        embed_dim=1280,
+        depth=32,
+        num_heads=16,
+        reg_tokens=7,
+        pos_embed_align_corners=True,
+    ),
+    'vit_giant_patch16_radio_v3': _radio_cfg(
+        embed_dim=1536,
+        depth=40,
+        num_heads=24,
+        reg_tokens=7,
+    ),
+    'vit_so400m_patch16_radio_v4': _radio_cfg(
+        embed_dim=1152,
+        depth=27,
+        num_heads=16,
+        mlp_ratio=4304 / 1152,
+        reg_tokens=9,
+    ),
+    'vit_huge_patch16_radio_v4': _radio_cfg(
+        embed_dim=1280,
+        depth=32,
+        num_heads=16,
+        reg_tokens=9,
     ),
 }
 
@@ -763,7 +824,15 @@ from timm.models.vision_transformer import checkpoint_filter_fn as _timm1_vit_fi
 
 def _vit_filter_fn(state_dict, model):
     target = getattr(model, 'encoder', model)
-    return _timm1_vit_filter_fn(state_dict, target, adapt_layer_scale=True)
+    cfg = getattr(target, 'cfg', None)
+    resample_kwargs = {}
+    if cfg is not None:
+        resample_kwargs = dict(
+            interpolation=cfg.pos_embed_interp_mode,
+            antialias=cfg.pos_embed_antialias,
+            align_corners=cfg.pos_embed_align_corners,
+        )
+    return _timm1_vit_filter_fn(state_dict, target, adapt_layer_scale=True, **resample_kwargs)
 
 
 from ._factory import register_family  # noqa: E402

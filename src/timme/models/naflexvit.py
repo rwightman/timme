@@ -96,6 +96,7 @@ class NaFlexVitCfg(ConfigMixin):
     proj_bias: bool = True
     attn_drop_rate: float = 0.0
     scale_attn_inner_norm: bool = False
+    use_key_only_attn_mask: bool = False  # [B, 1, 1, N] key-only mask for self-attention instead of [B, 1, N, N]
 
     # Regularization (encoder-local; head dropout lives on the head)
     init_values: Optional[float] = None
@@ -113,18 +114,25 @@ class NaFlexVitCfg(ConfigMixin):
     pos_embed_grid_size: Optional[Tuple[int, int]] = (16, 16)
     pos_embed_interp_mode: str = 'bicubic'
     pos_embed_ar_preserving: bool = False
+    pos_embed_antialias: bool = True  # antialias when downsampling learned position embeddings
+    pos_embed_align_corners: bool = False  # align_corners when resampling learned position embeddings
     pos_embed_use_grid_sample: bool = False
 
     # ROPE
-    rope_type: str = ''  # '' | 'none' | 'axial' | 'mixed' | 'dinov3'
+    rope_type: str = ''  # '' | 'none' | 'axial' | 'mixed' | 'dinov3' | 'mrope'
     rope_temperature: float = 10000.0
     rope_ref_feat_shape: Optional[Tuple[int, int]] = None
     rope_grid_offset: float = 0.0
     rope_grid_indexing: str = 'ij'
-    rope_rotate_half: bool = False
+    rope_rotate_half: bool = False  # DINOv3 and 'mrope' use True
+    rope_shift_coords: Optional[float] = None  # train-time coordinate shift in [-s, s], in rope grid units
+    rope_jitter_coords: Optional[float] = None  # train-time per-axis scale in [1/J, J]
+    rope_rescale_coords: Optional[float] = None  # train-time shared scale in [1/R, R]
+    rope_mrope_section: Optional[Tuple[int, int, int]] = None  # (T, H, W) channel split for rope_type='mrope'
 
     # Image processing
     dynamic_img_pad: bool = False
+    patchify_channels_last: bool = True  # patch flat layout, True = (ph, pw, C), False = (C, ph, pw)
 
     # Architecture knobs
     pre_norm: bool = False
@@ -174,6 +182,8 @@ class NaFlexVitCfg(ConfigMixin):
             self.pos_embed_grid_size = tuple(self.pos_embed_grid_size)
         if isinstance(self.rope_ref_feat_shape, list):
             self.rope_ref_feat_shape = tuple(self.rope_ref_feat_shape)
+        if isinstance(self.rope_mrope_section, list):
+            self.rope_mrope_section = tuple(self.rope_mrope_section)
         if isinstance(self.num_kv_heads, list):
             self.num_kv_heads = tuple(self.num_kv_heads)
 
@@ -228,6 +238,7 @@ class NaFlexVit(ImageEncoder):
         self.num_reg_tokens = cfg.reg_tokens
         self.has_class_token = cfg.class_token
         self.pool_include_prefix = cfg.pool_include_prefix
+        self.use_key_only_attn_mask = cfg.use_key_only_attn_mask
         self.grad_checkpointing = False
 
         # NaFlexEmbeds — patch + abs pos + class/reg tokens, dynamic-shape aware
@@ -245,15 +256,18 @@ class NaFlexVit(ImageEncoder):
             pos_embed_grid_size=cfg.pos_embed_grid_size,
             pos_embed_interp_mode=cfg.pos_embed_interp_mode,
             pos_embed_ar_preserving=cfg.pos_embed_ar_preserving,
+            pos_embed_antialias=cfg.pos_embed_antialias,
+            pos_embed_align_corners=cfg.pos_embed_align_corners,
             pos_embed_use_grid_sample=cfg.pos_embed_use_grid_sample,
             proj_norm_layer=embed_norm_layer,
             pos_drop_rate=cfg.pos_drop_rate,
             enable_patch_interpolator=cfg.enable_patch_interpolator,
+            channels_last=cfg.patchify_channels_last,
             **dd,
         )
         self.norm_pre = norm_layer(cfg.embed_dim, **dd) if cfg.pre_norm else nn.Identity()
 
-        # ROPE — optional, with three flavors
+        # ROPE — optional: mixed (per-layer learned freqs), axial, dinov3 or mrope (GenLIP-style interleaved)
         self.rope: Optional[nn.Module] = None
         self.rope_is_mixed = False
         if cfg.rope_type and cfg.rope_type != 'none':
@@ -261,9 +275,17 @@ class NaFlexVit(ImageEncoder):
                 RotaryEmbeddingCat,
                 RotaryEmbeddingDinoV3,
                 RotaryEmbeddingMixed,
+                RotaryEmbeddingMRope,
             )
 
+            rope_aug_kwargs = dict(
+                shift_coords=cfg.rope_shift_coords,
+                jitter_coords=cfg.rope_jitter_coords,
+                rescale_coords=cfg.rope_rescale_coords,
+            )
             if cfg.rope_type == 'mixed':
+                if cfg.rope_rotate_half:
+                    raise ValueError("Mixed RoPE requires rope_rotate_half=False")
                 self.rope = RotaryEmbeddingMixed(
                     cfg.embed_dim,
                     depth=cfg.depth,
@@ -271,6 +293,7 @@ class NaFlexVit(ImageEncoder):
                     temperature=cfg.rope_temperature,
                     feat_shape=None,
                     grid_indexing=cfg.rope_grid_indexing,
+                    **rope_aug_kwargs,
                     **dd,
                 )
                 self.rope_is_mixed = True
@@ -281,8 +304,10 @@ class NaFlexVit(ImageEncoder):
                     in_pixels=False,
                     feat_shape=None,
                     ref_feat_shape=cfg.rope_ref_feat_shape,
+                    rotate_half=cfg.rope_rotate_half,
                     grid_offset=cfg.rope_grid_offset,
                     grid_indexing=cfg.rope_grid_indexing,
+                    **rope_aug_kwargs,
                     **dd,
                 )
             elif cfg.rope_type == 'dinov3':
@@ -290,8 +315,20 @@ class NaFlexVit(ImageEncoder):
                     cfg.embed_dim // cfg.num_heads,
                     temperature=cfg.rope_temperature,
                     feat_shape=None,
+                    grid_offset=cfg.rope_grid_offset,
                     grid_indexing=cfg.rope_grid_indexing,
                     rotate_half=cfg.rope_rotate_half,
+                    **rope_aug_kwargs,
+                    **dd,
+                )
+            elif cfg.rope_type == 'mrope':
+                assert cfg.rope_mrope_section is not None, "rope_type='mrope' requires cfg.rope_mrope_section"
+                self.rope = RotaryEmbeddingMRope(
+                    cfg.embed_dim // cfg.num_heads,
+                    mrope_section=cfg.rope_mrope_section,
+                    temperature=cfg.rope_temperature,
+                    grid_indexing=cfg.rope_grid_indexing,
+                    **rope_aug_kwargs,
                     **dd,
                 )
             else:
@@ -508,6 +545,8 @@ class NaFlexVit(ImageEncoder):
             attn_mask = create_attention_mask(
                 patch_valid,
                 num_prefix_tokens=self.num_prefix_tokens,
+                symmetric=not self.use_key_only_attn_mask,
+                q_len=1 if self.use_key_only_attn_mask else None,
                 dtype=x.dtype,
             )
 
@@ -793,6 +832,21 @@ NAFLEXVIT_WEIGHT_LAYOUT = WeightLayout(
 # Variant configs
 # ======================================================================
 
+def _radio_cfg(**kwargs) -> NaFlexVitCfg:
+    """RADIO ViT base cfg (class token pool, no final norm, 128x128 AR-preserving bilinear pos embed)."""
+    return NaFlexVitCfg(
+        patch_size=16,
+        class_token=True,
+        global_pool='token',
+        final_norm=False,
+        pos_embed_grid_size=(128, 128),
+        pos_embed_interp_mode='bilinear',
+        pos_embed_ar_preserving=True,
+        pos_embed_antialias=False,
+        **kwargs,
+    )
+
+
 NAFLEXVIT_CFGS: Dict[str, NaFlexVitCfg] = {
     'naflexvit_base_patch16_gap': NaFlexVitCfg(
         patch_size=16,
@@ -878,6 +932,51 @@ NAFLEXVIT_CFGS: Dict[str, NaFlexVitCfg] = {
         global_pool='map',
         pos_embed_interp_mode='bilinear',
     ),
+    # NVIDIA C-RADIOv3 / v4 backbones. Pos embed is stored on a 128x128 grid (2048px max), bilinearly resized to
+    # a square of the largest grid dim then cropped top-left. Per-teacher summary CLS tokens beyond the first are
+    # treated as registers. pos_embed_align_corners matches each checkpoint's HF Hub code (all C-RADIOv3 were
+    # released w/ align_corners=True, the v3-L/g repo code switched to False, C-RADIOv4 uses False).
+    'naflexvit_base_patch16_radio_v3': _radio_cfg(
+        embed_dim=768,
+        depth=12,
+        num_heads=12,
+        init_values=1e-5,
+        reg_tokens=7,
+        pos_embed_align_corners=True,
+    ),
+    'naflexvit_large_patch16_radio_v3': _radio_cfg(
+        embed_dim=1024,
+        depth=24,
+        num_heads=16,
+        init_values=1e-5,
+        reg_tokens=7,
+    ),
+    'naflexvit_huge_patch16_radio_v3': _radio_cfg(
+        embed_dim=1280,
+        depth=32,
+        num_heads=16,
+        reg_tokens=7,
+        pos_embed_align_corners=True,
+    ),
+    'naflexvit_giant_patch16_radio_v3': _radio_cfg(
+        embed_dim=1536,
+        depth=40,
+        num_heads=24,
+        reg_tokens=7,
+    ),
+    'naflexvit_so400m_patch16_radio_v4': _radio_cfg(
+        embed_dim=1152,
+        depth=27,
+        num_heads=16,
+        mlp_ratio=4304 / 1152,
+        reg_tokens=9,
+    ),
+    'naflexvit_huge_patch16_radio_v4': _radio_cfg(
+        embed_dim=1280,
+        depth=32,
+        num_heads=16,
+        reg_tokens=9,
+    ),
 }
 
 
@@ -924,8 +1023,8 @@ def create_naflexvit_head(
             dtype=dtype,
         )
 
-    # Avg / token pool — use TokenLinearHead with optional fc_norm
-    use_fc_norm = encoder._head_uses_fc_norm
+    # Avg / token pool — use TokenLinearHead with optional fc_norm (only present w/ final_norm, as in timm)
+    use_fc_norm = cfg.final_norm and encoder._head_uses_fc_norm
     return TokenLinearHead(
         in_features=embed_dim,
         num_classes=num_classes,

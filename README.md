@@ -2,7 +2,7 @@
 
 `timme` is an experimental refactor of [timm](https://github.com/huggingface/pytorch-image-models) that splits every image model into a reusable **encoder** and a separate **head**. It's a thin layer on top of timm — for now it reuses timm's blocks, layers, hub integration, and pretrained-weight infrastructure, while exposing a cleaner API for feature extraction, head swapping, and weight remapping.
 
-> **Status:** alpha / proof-of-concept. 9 model families wired (~109 variants). The shape of the public API is settling but not stable. Not production-ready.
+> **Status:** alpha / proof-of-concept. 15 model families wired (~169 variants). The shape of the public API is settling but not stable. Not production-ready.
 
 ## Why
 
@@ -168,20 +168,20 @@ timme-train-ssl -c configs/nepa_vit.yaml --data.path /data/imagenet
 
 ## What's implemented
 
-Current model coverage is 120 variants across 9 families, all exact-matching
+Current model coverage is 169 variants across 15 families, all exact-matching
 timm pretrained weights:
 
 | family       | example variants                                                        |
 |--------------|-------------------------------------------------------------------------|
 | ResNet       | `resnet18`, `resnet50`, `resnet101`, `resnet50d`, `seresnet50`          |
-| ViT          | `vit_tiny/small/base/large_patch16_224/384`, CLIP/DINOv2 variants       |
+| ViT          | `vit_tiny/small/base/large_patch16_224/384`, CLIP/DINOv2/TIPSv2, C-RADIOv3/v4 |
 | ConvNeXt     | `convnext_tiny/small/base/large`, `convnextv2_base`                     |
 | MobileNetV3  | `mobilenetv3_large_100`, `mobilenetv3_small_100`                        |
-| ByobNet      | ~70 variants — gernet, resnet51q, regnetz, eca_resnet, etc.             |
+| ByobNet      | ~48 variants — gernet, resnet51q, regnetz, eca_resnet, etc.             |
 | DeiT         | `deit_*`, `deit3_*`, distilled `deit_*_distilled_*`                     |
 | LeViT        | `levit_128/192/256/384`, conv-mode variants                             |
-| NaFlexViT    | `naflexvit_base/so150m2/so400m_patch16_*` (gap, par_gap, map, siglip)   |
-| EVA / EVA02  | `eva_giant_patch14_*`, `eva02_*`, CLIP, DINOv3 ViT variants             |
+| NaFlexViT    | `naflexvit_base/so150m2/so400m_patch16_*` (gap, par_gap, map, siglip), C-RADIOv3/v4 |
+| EVA / EVA02  | `eva_giant_patch14_*`, `eva02_*`, CLIP, DINOv3, LingBot, Sapiens2 ViTs  |
 | Gemma4 ViT   | `gemma4_vit_167m`, Gemma 4 vision tower                                 |
 | Qwen3 ViT    | `qwen3_vit_88m/306m/416m`, Qwen3-VL / 3.5 vision towers                 |
 | DeepSeek ViT | `deepseek_vit_412m`, DeepSeek-V4 vision tower                           |

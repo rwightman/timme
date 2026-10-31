@@ -556,6 +556,7 @@ def build_gemma4_classifier(
         num_classes: int = 1000,
         global_pool: Optional[str] = None,
         drop_rate: float = 0.0,
+        encoder_pool: str = '',
         **kwargs,
 ) -> ImageClassifier:
     """Build an avg-pool linear-probe classifier on raw patch tokens.
@@ -563,11 +564,16 @@ def build_gemma4_classifier(
     No classifier-trained Gemma4 weights exist; this mirrors timm's
     Gemma4VitClassifier default (native soft-pool disabled, masked-mean over
     patch tokens, param-less RmsNorm, linear head) so the model can be
-    fine-tuned. ``global_pool`` here is the *head* pool; the encoder's native
-    ``output_pool`` is forced to ``'none'`` so the head owns all pooling.
+    fine-tuned. ``global_pool`` here is the *head* pool.
+
+    Args:
+        encoder_pool: Encoder-side pool before the head pool. ``''`` / ``'none'`` (default) pools over raw patch
+            tokens, ``'soft'`` enables the native VLM ``k×k`` soft-token pool so the head pools soft tokens.
     """
-    kwargs.pop('output_pool', None)  # head owns pooling on the classifier path
-    cfg = cfg.overlay(output_pool='none', **kwargs)
+    assert encoder_pool in ('', 'none', 'soft'), \
+        f"encoder_pool must be '', 'none', or 'soft' (got {encoder_pool!r})."
+    kwargs.pop('output_pool', None)  # encoder_pool selects the encoder pool on the classifier path
+    cfg = cfg.overlay(output_pool='soft' if encoder_pool == 'soft' else 'none', **kwargs)
     encoder = Gemma4Vit(cfg=cfg, **kwargs)
     pool_type = global_pool or 'avg'
     # Param-less RmsNorm matches timm's classifier norm (affine=False) and keeps
