@@ -91,6 +91,7 @@ from .optim import (
     create_train_optimizer,
     create_train_scheduler,
     get_optimizer_lr,
+    scheduled_epochs,
 )
 
 # Training loop
@@ -101,8 +102,11 @@ from .validate import validate, validate_with_task, validate_knn
 
 # Checkpoint management
 from .checkpoint import (
+    check_run_config,
     get_output_dir,
     load_pretrained,
+    resolve_end_epoch,
+    resolve_resume_path,
     resume_training,
     save_config,
     setup_checkpoint_saver,
@@ -153,6 +157,7 @@ __all__ = [
     'create_train_optimizer',
     'create_train_scheduler',
     'get_optimizer_lr',
+    'scheduled_epochs',
     # Training
     'train_one_epoch',
     # Validation
@@ -161,6 +166,9 @@ __all__ = [
     'validate_knn',
     # Checkpoint
     'setup_checkpoint_saver',
+    'check_run_config',
+    'resolve_resume_path',
+    'resolve_end_epoch',
     'resume_training',
     'load_pretrained',
     'save_config',

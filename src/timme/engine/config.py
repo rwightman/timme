@@ -202,6 +202,7 @@ class SchedulerConfig:
     sched: str = 'cosine'
     epochs: int = 300
     start_epoch: Optional[int] = None
+    stop_epoch: Optional[int] = None  # stop after N completed epochs, schedule horizon still set by epochs
     decay_epochs: Optional[float] = None  # None = 90 (step), 0.2 fraction of schedule (wsd / rsqrt)
     decay_milestones: Tuple[int, ...] = (90, 180, 270)
     decay_rate: float = 0.1
@@ -317,6 +318,7 @@ class MiscConfig:
     val_interval: int = 1
     recovery_interval: int = 0
     checkpoint_hist: int = 10
+    save_epochs: Tuple[int, ...] = ()  # keep a resumable milestone-N checkpoint after N completed epochs
     output: str = ''
     experiment: str = ''
     eval_metric: str = 'top1'

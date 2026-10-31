@@ -217,6 +217,54 @@ def save_config(cfg: TrainConfig, output_dir: str, filename: str = 'config.yaml'
     return config_path
 
 
+def check_run_config(cfg: TrainConfig) -> None:
+    """Validate the run control options (resume, stop epoch, milestones) before any setup.
+
+    Raises:
+        ValueError: If ``resume='auto'`` has no experiment name, or stop / save epochs are not positive.
+    """
+    if cfg.model.resume == 'auto' and not cfg.misc.experiment:
+        raise ValueError("resume='auto' requires misc.experiment so the output dir to resume from is known.")
+    if cfg.scheduler.stop_epoch is not None and cfg.scheduler.stop_epoch < 1:
+        raise ValueError('scheduler.stop_epoch must be a positive number of completed epochs.')
+    if any(e < 1 for e in cfg.misc.save_epochs):
+        raise ValueError('misc.save_epochs values are completed epoch counts and must be positive.')
+
+
+def resolve_resume_path(cfg: TrainConfig) -> str:
+    """Resolve the checkpoint to resume from.
+
+    ``resume='auto'`` resumes in place from the experiment's own ``last.pth.tar`` if there is one, otherwise the run
+    starts fresh. Any other value is returned as is.
+
+    Returns:
+        Checkpoint path, or '' to start a new run.
+    """
+    if cfg.model.resume != 'auto':
+        return cfg.model.resume
+    resume_path = os.path.join(cfg.misc.output or './output/train', cfg.misc.experiment, 'last.pth.tar')
+    if not os.path.isfile(resume_path):
+        _logger.info(f"No checkpoint at '{resume_path}', starting a new run.")
+        return ''
+    return resume_path
+
+
+def resolve_end_epoch(stop_epoch: Optional[int], start_epoch: int, num_epochs: int) -> int:
+    """Epoch to stop training at, ``stop_epoch`` ends a run early without changing the schedule horizon.
+
+    Raises:
+        ValueError: If ``stop_epoch`` is outside the start epoch and the scheduled epochs.
+    """
+    if stop_epoch is None:
+        return num_epochs
+    if not start_epoch <= stop_epoch <= num_epochs:
+        raise ValueError(
+            f'scheduler.stop_epoch {stop_epoch} must be within the start epoch {start_epoch} and the scheduled '
+            f'{num_epochs} epochs.'
+        )
+    return stop_epoch
+
+
 def get_output_dir(base_output: str, experiment_name: str) -> str:
     """Get output directory for experiment.
 

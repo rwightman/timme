@@ -70,6 +70,7 @@ from timme.engine import (
     setup_device,
     is_primary,
     check_naflex_config,
+    check_run_config,
     create_train_model,
     create_train_loader,
     create_multiview_train_loader,
@@ -79,6 +80,8 @@ from timme.engine import (
     train_one_epoch,
     validate_knn,
     setup_checkpoint_saver,
+    resolve_end_epoch,
+    resolve_resume_path,
     resume_training,
     save_config,
     get_output_dir,
@@ -279,6 +282,7 @@ def train_ssl(cfg: TrainConfig) -> Optional[float]:
 
     # Setup device and distributed training
     check_naflex_config(cfg)
+    check_run_config(cfg)
     device_env = setup_device(cfg.device, seed=cfg.misc.seed)
 
     if device_env.distributed:
@@ -396,17 +400,18 @@ def train_ssl(cfg: TrainConfig) -> Optional[float]:
     )
 
     # Resume task checkpoint before compile / DDP wrapping.
+    resume_path = resolve_resume_path(cfg)
     resume_epoch = None
-    if cfg.model.resume:
+    if resume_path:
         resume_epoch = resume_training(
             task,
             optimizer,
-            cfg.model.resume,
+            resume_path,
             device_env,
             no_resume_opt=cfg.model.no_resume_opt,
         )
         if cfg.ema.model_ema:
-            load_task_ema_checkpoint(task, cfg.model.resume)
+            load_task_ema_checkpoint(task, resume_path)
 
     # Prepare for distributed training
     if device_env.distributed:
@@ -459,7 +464,7 @@ def train_ssl(cfg: TrainConfig) -> Optional[float]:
             output_dir,
             device_env,
             decreasing_metric=decreasing_metric,
-            resume_path=cfg.model.resume,
+            resume_path=resume_path,
         )
 
         # Save config
@@ -484,6 +489,9 @@ def train_ssl(cfg: TrainConfig) -> Optional[float]:
 
     if lr_scheduler is not None and start_epoch > 0:
         lr_scheduler.step_update(start_epoch * updates_per_epoch)
+    end_epoch = resolve_end_epoch(cfg.scheduler.stop_epoch, start_epoch, num_epochs)
+    if end_epoch != num_epochs and is_primary(device_env):
+        _logger.info(f'Stopping after {end_epoch} of {num_epochs} scheduled epochs.')
 
     if output_dir is not None:
         # A resumed run re-logs from start_epoch, a fresh run into an existing dir starts a new summary
@@ -494,7 +502,7 @@ def train_ssl(cfg: TrainConfig) -> Optional[float]:
     best_epoch = saver.best_epoch if saver is not None else None
 
     try:
-        for epoch in range(start_epoch, num_epochs):
+        for epoch in range(start_epoch, end_epoch):
             # Set epoch for distributed sampler
             if hasattr(loader_train.dataset, 'set_epoch'):
                 loader_train.dataset.set_epoch(epoch)
@@ -528,7 +536,8 @@ def train_ssl(cfg: TrainConfig) -> Optional[float]:
 
             # Validation / Checkpointing
             epoch_p_1 = epoch + 1
-            if epoch_p_1 % cfg.misc.val_interval != 0 and epoch_p_1 != num_epochs:
+            save_milestone = epoch_p_1 in cfg.misc.save_epochs
+            if epoch_p_1 % cfg.misc.val_interval != 0 and epoch_p_1 != end_epoch and not save_milestone:
                 continue
 
             # For SSL, use training loss as the epoch metric (eval loss isn't useful)
@@ -594,6 +603,8 @@ def train_ssl(cfg: TrainConfig) -> Optional[float]:
             # Save checkpoint
             if saver is not None:
                 best_metric, best_epoch = saver.save_checkpoint(epoch, metric=latest_metric)
+                if save_milestone:
+                    saver.save_milestone(epoch_p_1)
 
     except KeyboardInterrupt:
         _logger.info('Training interrupted by user')

@@ -10,7 +10,16 @@ import torch.nn as nn
 
 from timm import utils
 
-from timme.engine import TrainConfig, check_naflex_config, resolve_ema_dtype, setup_checkpoint_saver
+from timme.engine import (
+    TrainConfig,
+    check_naflex_config,
+    check_run_config,
+    resolve_ema_dtype,
+    resolve_end_epoch,
+    resolve_resume_path,
+    scheduled_epochs,
+    setup_checkpoint_saver,
+)
 from timme.engine.config import EMAConfig, SchedulerConfig
 from timme.engine.device import DeviceEnv
 from timme.engine.optim import create_train_scheduler
@@ -279,3 +288,47 @@ def test_resolve_ema_dtype():
     assert resolve_ema_dtype(EMAConfig(), torch.bfloat16) is None
     assert resolve_ema_dtype(EMAConfig(model_ema_force_fp32=True), torch.bfloat16) == torch.float32
     assert resolve_ema_dtype(EMAConfig(), torch.float16) == torch.float32
+
+
+def test_run_config_checks():
+    cfg = TrainConfig()
+    check_run_config(cfg)
+    cfg.model.resume = 'auto'
+    with pytest.raises(ValueError, match='experiment'):
+        check_run_config(cfg)
+    cfg.misc.experiment = 'exp'
+    check_run_config(cfg)
+    cfg.scheduler.stop_epoch = 0
+    with pytest.raises(ValueError, match='stop_epoch'):
+        check_run_config(cfg)
+    cfg.scheduler.stop_epoch = None
+    cfg.misc.save_epochs = (0,)
+    with pytest.raises(ValueError, match='save_epochs'):
+        check_run_config(cfg)
+
+
+def test_resolve_resume_path_auto(tmp_path):
+    cfg = TrainConfig()
+    cfg.model.resume = 'auto'
+    cfg.misc.output = str(tmp_path)
+    cfg.misc.experiment = 'exp'
+    assert resolve_resume_path(cfg) == ''  # nothing to resume, start a new run
+    (tmp_path / 'exp').mkdir()
+    (tmp_path / 'exp' / 'last.pth.tar').write_bytes(b'')
+    assert resolve_resume_path(cfg) == str(tmp_path / 'exp' / 'last.pth.tar')
+    cfg.model.resume = 'some/checkpoint.pth'
+    assert resolve_resume_path(cfg) == 'some/checkpoint.pth'
+
+
+def test_resolve_end_epoch():
+    assert resolve_end_epoch(None, 0, 10) == 10
+    assert resolve_end_epoch(4, 2, 10) == 4
+    with pytest.raises(ValueError):
+        resolve_end_epoch(11, 0, 10)
+    with pytest.raises(ValueError):
+        resolve_end_epoch(1, 2, 10)
+
+
+def test_scheduled_epochs():
+    assert scheduled_epochs(SchedulerConfig(epochs=100, warmup_epochs=5, cooldown_epochs=3)) == 108
+    assert scheduled_epochs(SchedulerConfig(sched='wsd', epochs=43, decay_epochs=8, warmup_epochs=5)) == 48

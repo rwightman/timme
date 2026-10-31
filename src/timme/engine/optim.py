@@ -8,6 +8,7 @@ import copy
 import logging
 from typing import Any, Dict, Optional, Tuple
 
+import torch
 import torch.nn as nn
 from torch.optim import Optimizer
 
@@ -132,6 +133,29 @@ def create_train_optimizer(
     return optimizer
 
 
+def _train_scheduler_kwargs(cfg: SchedulerConfig) -> Dict[str, Any]:
+    """Scheduler factory kwargs, timme steps schedules per optimizer update with warmup as a prefix."""
+    if cfg.sched == 'plateau':
+        # Plateau is deprecated in timm and only steps per epoch on a metric, timme steps per update.
+        raise ValueError("The 'plateau' LR scheduler is not supported, it requires per-epoch metric stepping.")
+    sched_kwargs = scheduler_kwargs(cfg)
+    sched_kwargs['step_on_epochs'] = False
+    sched_kwargs['warmup_prefix'] = True
+    return sched_kwargs
+
+
+def scheduled_epochs(cfg: SchedulerConfig) -> int:
+    """Total epochs a training run with this schedule config runs for.
+
+    Computed by the scheduler factory, cycle schedules multiply the horizon and warmup / cooldown epochs are added,
+    so the rules aren't re-derived here. A throwaway optimizer stands in for the real one.
+    """
+    optimizer = torch.optim.SGD([torch.nn.Parameter(torch.zeros(1))], lr=0.1)
+    # A large synthetic update count so fractional decay phases don't round to zero updates
+    _, num_epochs = create_scheduler_v2(optimizer, **_train_scheduler_kwargs(cfg), updates_per_epoch=1_000_000)
+    return num_epochs
+
+
 def create_train_scheduler(
         optimizer: Optimizer,
         cfg: SchedulerConfig,
@@ -162,20 +186,9 @@ def create_train_scheduler(
             optimizer, sched_cfg, updates_per_epoch=1000, device_env
         )
     """
-    if cfg.sched == 'plateau':
-        # Plateau is deprecated in timm and only steps per epoch on a metric, timme steps per update.
-        raise ValueError("The 'plateau' LR scheduler is not supported, it requires per-epoch metric stepping.")
-
-    # Build scheduler kwargs. timme train loops step schedules per optimizer
-    # update only, and always treat warmup as a prefix to the main schedule.
-    sched_kwargs = scheduler_kwargs(cfg)
-    sched_kwargs['step_on_epochs'] = False
-    sched_kwargs['warmup_prefix'] = True
-
-    # Create scheduler
     lr_scheduler, num_epochs = create_scheduler_v2(
         optimizer,
-        **sched_kwargs,
+        **_train_scheduler_kwargs(cfg),
         updates_per_epoch=updates_per_epoch,
     )
 
