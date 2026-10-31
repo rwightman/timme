@@ -61,6 +61,7 @@ class ResNetCfg(ConfigMixin):
     act_layer: str = 'relu'
     norm_layer: str = 'batchnorm2d'
     aa_layer: str = ''
+    attn_layer: str = ''  # block attention via timm create_attn, e.g. 'se', 'eca'
     drop_path_rate: float = 0.0
     drop_block_rate: float = 0.0
     zero_init_last: bool = True
@@ -337,7 +338,7 @@ RESNET_CFGS = {
     'seresnet50': ResNetCfg(
         block='Bottleneck',
         layers=(3, 4, 6, 3),
-        # block_args would handle SE — extension point
+        attn_layer='se',
     ),
 }
 
@@ -371,6 +372,7 @@ def _resnet_kwargs(cfg: ResNetCfg) -> Dict[str, Any]:
         drop_path_rate=cfg.drop_path_rate,
         drop_block_rate=cfg.drop_block_rate,
         zero_init_last=cfg.zero_init_last,
+        block_args=dict(attn_layer=cfg.attn_layer) if cfg.attn_layer else None,
     )
 
 

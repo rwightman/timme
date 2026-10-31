@@ -361,6 +361,12 @@ class ByobNet(ImageEncoder):
 BYOBNET_WEIGHT_LAYOUT = WeightLayout(
     encoder=('stem', 'stages', 'final_conv'),
     head=(('head', 'head'),),  # timm1 already nests head.fc.* etc. — identity
+    # timm1 attention-pool heads (CLIP ResNets) are a bare AttentionPool2d at 'head' whose output projection is
+    # the classifier. Pool params move under head.attn_pool, the projection becomes SpatialAttentionHead.fc.
+    renames=(
+        ('head.proj', 'head.fc'),
+        *((f'head.{n}', f'head.attn_pool.{n}') for n in ('q', 'k', 'v', 'qkv', 'pos_embed', 'cls_token')),
+    ),
 )
 
 
@@ -412,7 +418,7 @@ def create_byobnet_head(
             attn_pool = AttentionPool2d(
                 num_features,
                 embed_dim=cfg.head_hidden_size,
-                out_features=None,  # head owns the final fc
+                out_features=0,  # no pool projection, head.fc is the (timm1 head.proj) output projection
                 feat_size=encoder.feat_size,
                 pool_type=pool_type,
                 qkv_separate=True,
@@ -422,7 +428,7 @@ def create_byobnet_head(
             attn_pool = RotAttentionPool2d(
                 num_features,
                 embed_dim=cfg.head_hidden_size,
-                out_features=None,
+                out_features=0,
                 ref_feat_size=encoder.feat_size,
                 pool_type=pool_type,
                 qkv_separate=True,

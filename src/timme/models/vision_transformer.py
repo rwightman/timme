@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass
+from functools import partial
 from typing import Any, Callable, ClassVar, Dict, Final, FrozenSet, List, Literal, Optional, Set, Tuple, Type, Union
 
 import torch
@@ -100,6 +101,7 @@ class VisionTransformerCfg(ConfigMixin):
 
     # Norms, activations, layer types — all strings for serialization
     norm_layer: str = 'layernorm'
+    norm_eps: Optional[float] = None  # None = norm_layer default (1e-6 for timm LayerNorm)
     act_layer: str = 'gelu'
     block_fn: str = 'Block'
     mlp_layer: str = 'Mlp'
@@ -140,6 +142,12 @@ def _resolve_layer(name: str, default=None):
     # For norm/act layers, delegate to timm's existing string resolvers
     resolved = get_norm_layer(name) or get_act_layer(name)
     return resolved or default
+
+
+def _resolve_norm_layer(norm_layer: Optional[LayerType], eps: Optional[float] = None) -> Callable:
+    """Resolve a norm layer (default timm LayerNorm), binding eps when specified."""
+    norm_layer = get_norm_layer(norm_layer) or LayerNorm
+    return partial(norm_layer, eps=eps) if eps is not None else norm_layer
 
 
 class VisionTransformer(ImageEncoder):
@@ -183,7 +191,7 @@ class VisionTransformer(ImageEncoder):
         in_chans = cfg.in_chans
 
         dd = {'device': device, 'dtype': dtype}
-        norm_layer = get_norm_layer(cfg.norm_layer) or LayerNorm
+        norm_layer = _resolve_norm_layer(cfg.norm_layer, cfg.norm_eps)
         embed_norm_layer = get_norm_layer(kwargs.get('embed_norm_layer'))  # not in config yet
         act_layer = get_act_layer(cfg.act_layer) or nn.GELU
         block_fn = _resolve_layer(cfg.block_fn, Block)
@@ -564,7 +572,7 @@ VIT_CFGS = {
         depth=12,
         num_heads=12,
         pre_norm=True,
-        no_embed_class=True,
+        norm_eps=1e-5,
     ),
     # DINOv2 register tokens
     'vit_base_patch14_reg4_dinov2': VisionTransformerCfg(
@@ -572,6 +580,7 @@ VIT_CFGS = {
         embed_dim=768,
         depth=12,
         num_heads=12,
+        init_values=1e-5,
         reg_tokens=4,
         no_embed_class=True,
         class_token=True,
@@ -639,13 +648,14 @@ def create_vit_head(
         num_heads: int = 12,
         mlp_ratio: float = 4.0,
         norm_layer: Optional[LayerType] = None,
+        norm_eps: Optional[float] = None,
         act_layer: Optional[LayerType] = None,
         device=None,
         dtype=None,
 ) -> Union[TokenLinearHead, TokenAttentionHead]:
     """Create the appropriate head for a ViT encoder based on pool type."""
     dd = dict(device=device, dtype=dtype)
-    _norm_layer = get_norm_layer(norm_layer) or LayerNorm
+    _norm_layer = _resolve_norm_layer(norm_layer, norm_eps)
     embed_dim = encoder.output_dim
 
     # Determine whether fc_norm is needed
@@ -739,6 +749,7 @@ def build_vit_classifier(
         num_heads=cfg.num_heads,
         mlp_ratio=cfg.mlp_ratio,
         norm_layer=cfg.norm_layer,
+        norm_eps=cfg.norm_eps,
         act_layer=cfg.act_layer,
     )
     return ImageClassifier(encoder, head)

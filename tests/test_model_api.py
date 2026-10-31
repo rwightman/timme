@@ -15,6 +15,43 @@ def test_meta_device_construction(name):
     assert model.encoder.output_dim > 0
 
 
+def _timm_name(name):
+    from timme.models._factory import _pretrained_lookup_name
+
+    return _pretrained_lookup_name(name)
+
+
+@pytest.mark.parametrize('name', [n for n in timme.list_models() if timm.is_model(_timm_name(n))])
+def test_state_dict_matches_timm(name):
+    """timm state_dict passed through the timme filter chain must exactly cover the timme model.
+
+    Catches cfg drift vs timm (missing SE / LayerScale, pos_embed layout, head key mapping) that random-init
+    construction alone does not.
+    """
+    from timme.models._factory import _make_filter_fn, _resolve
+
+    entry, _, _ = _resolve(name)
+    with torch.device('meta'):
+        timm_model = timm.create_model(_timm_name(name), num_classes=1000)
+        model = timme.create_model(name, num_classes=1000)
+    state_dict = _make_filter_fn(entry)(dict(timm_model.state_dict()), model)
+    expected = model.state_dict()
+    if not timm_model.num_classes:
+        # encoder-only timm counterpart (e.g. gemma4 *_enc pretrained alias), no head weights to compare
+        expected = {k: v for k, v in expected.items() if k.startswith('encoder.')}
+    assert sorted(state_dict) == sorted(expected)
+    mismatched = [k for k, v in state_dict.items() if v.shape != expected[k].shape]
+    assert not mismatched
+
+
+def test_clip_resnet_attn_pool_head():
+    """CLIP ResNet attention pool output projection maps to the head classifier (timm head.proj)."""
+    model = timme.create_model('resnet50_clip', num_classes=1024)
+    assert isinstance(model.head.attn_pool.proj, torch.nn.Identity)
+    assert model.head.fc.in_features == model.head.pre_logits_dim == 2048
+    assert model.pretrained_cfg['classifier'] == 'head.fc'
+
+
 # (model, indices to prune to, expected encoder output channels)
 _PRUNE_CASES = [
     ('resnet18', [0], 64),
