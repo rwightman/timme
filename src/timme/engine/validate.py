@@ -432,6 +432,19 @@ def validate_knn(
 
     metrics = eval_task.compute_metrics()
 
+    # Each rank classified its own shard of queries against the full gallery, reduce to the full query set
+    if device_env.distributed:
+        num_samples = metrics.get('eval_samples', 0.0)
+        stats = torch.tensor(
+            [metrics.get('knn_acc', 0.0) * num_samples / 100.0, num_samples],
+            dtype=torch.float64,
+            device=device,
+        )
+        torch.distributed.all_reduce(stats)
+        metrics['eval_samples'] = stats[1].item()
+        if stats[1].item() > 0:
+            metrics['knn_acc'] = 100.0 * stats[0].item() / stats[1].item()
+
     if is_primary(device_env):
         _logger.info(f"KNN accuracy{log_suffix}: {metrics.get('knn_acc', 0):.2f}%")
 

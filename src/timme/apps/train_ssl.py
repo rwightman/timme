@@ -358,6 +358,8 @@ def train_ssl(cfg: TrainConfig) -> Optional[float]:
             patch_size=_encoder_patch_size(model),
         )
     else:
+        if ssl_method == 'nepa' and cfg.naflex.naflex_loader:
+            raise ValueError('naflex_loader is not supported with nepa, it requires fixed grid image batches.')
         # Single-view methods (NEPA, etc.) use standard loader
         _logger.info(f'Creating standard loader for {ssl_method}')
         loader_train, mixup_fn, naflex_mode = create_train_loader(

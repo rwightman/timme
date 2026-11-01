@@ -16,6 +16,13 @@ Usage:
         --checkpoint /path/to/checkpoint.pth \
         --data-dir /path/to/imagenet \
         --k 1 5 10 20 100
+
+    # NEPA checkpoints, evaluate with the causal attention used in training
+    python -m timme.apps.eval_knn \
+        --model vit_tiny_patch16_224 \
+        --checkpoint /path/to/checkpoint.pth \
+        --data-dir /path/to/imagenet \
+        --causal
 """
 
 import argparse
@@ -29,6 +36,8 @@ import torch.nn.functional as F
 
 import timme
 from timme.arch import clean_state_dict
+from timme.task.eval_task import FeatureEvalModel, pool_features
+from timme.task.nepa import NEPAFeatureModel
 from timm.data import create_dataset, create_loader, resolve_data_config
 from timm.utils import setup_default_logging, ParseKwargs
 
@@ -125,10 +134,23 @@ parser.add_argument(
 # Feature extraction
 parser.add_argument(
     '--feature-type',
-    default='cls',
+    default='',
     type=str,
-    choices=['cls', 'avg', 'max'],
-    help='feature extraction type: cls (CLS token), avg (global average), max (global max)',
+    choices=['', 'cls', 'token', 'avg', 'max', 'last'],
+    help='feature pooling: cls/token (first token), avg (global average), max (global max), last (last token), '
+    'default: encoder default pool, avg with --causal',
+)
+parser.add_argument(
+    '--causal',
+    action='store_true',
+    default=False,
+    help='extract features with causal attention, use for causally trained (NEPA) checkpoints',
+)
+parser.add_argument(
+    '--prefix-bidirectional',
+    action='store_true',
+    default=False,
+    help='with --causal, prefix tokens attend bidirectionally (match NEPA prefix_bidirectional training)',
 )
 
 # DataLoader
@@ -207,9 +229,10 @@ parser.add_argument(
 
 def extract_features(
         model,
+        encoder,
         loader,
         device,
-        feature_type='cls',
+        feature_type='',
         amp=False,
         channels_last=False,
         log_interval=50,
@@ -218,10 +241,11 @@ def extract_features(
     """Extract features from a dataset.
 
     Args:
-        model: Feature extractor model
+        model: Feature extractor (``FeatureEvalModel``) returning unpooled features
+        encoder: Encoder providing traits for pooling
         loader: DataLoader for the dataset
         device: Device to use
-        feature_type: 'cls' for CLS token, 'avg' for global average, 'max' for global max
+        feature_type: Pooling type, see ``timme.task.eval_task.pool_features``
         amp: Use automatic mixed precision
         channels_last: Use channels_last memory format
         log_interval: Log progress every N batches
@@ -249,11 +273,10 @@ def extract_features(
                 images = images.contiguous(memory_format=torch.channels_last)
 
             with amp_autocast():
-                if hasattr(model, 'forward_features'):
-                    features = model.forward_features(images)
-                else:
-                    features = model(images)
-                features = pool_features(model, features, feature_type=feature_type)
+                features = model(images)
+                if isinstance(features, (tuple, list)):
+                    features = features[0]
+                features = pool_features(features, encoder, feature_type)
 
                 # L2 normalize features
                 features = F.normalize(features.float(), dim=1)
@@ -273,31 +296,6 @@ def extract_features(
     labels = torch.cat(all_labels, dim=0)
 
     return features, labels
-
-
-def pool_features(model, features, feature_type='cls'):
-    """Pool raw model features into a 2D feature matrix."""
-    if isinstance(features, (tuple, list)):
-        features = features[0]
-    if features.dim() == 2:
-        return features
-    if features.dim() == 3:
-        traits = getattr(getattr(model, 'encoder', model), 'traits', None)
-        num_prefix = getattr(traits, 'num_prefix_tokens', 0)
-        include_prefix = getattr(traits, 'pool_include_prefix', False)
-        if feature_type == 'cls':
-            return features[:, 0]
-        if num_prefix and not include_prefix:
-            features = features[:, num_prefix:]
-        if feature_type == 'avg':
-            return features.mean(dim=1)
-        if feature_type == 'max':
-            return features.amax(dim=1)
-    elif features.dim() == 4:
-        if feature_type == 'max':
-            return features.amax(dim=(2, 3))
-        return features.mean(dim=(2, 3))
-    raise ValueError(f"Cannot pool features with shape {features.shape}")
 
 
 def unwrap_encoder_state_dict(state_dict):
@@ -449,8 +447,19 @@ def main():
     if args.channels_last:
         model = model.to(memory_format=torch.channels_last)
 
+    encoder = model
+    feature_type = args.feature_type
+    if args.causal:
+        # A causally trained encoder is out of distribution with bidirectional attention. The class token only
+        # attends to itself under a causal mask, so default to average pooling.
+        feature_model = NEPAFeatureModel(model, causal=True, prefix_bidirectional=args.prefix_bidirectional)
+        feature_type = feature_type or 'avg'
+    else:
+        feature_model = FeatureEvalModel(model)
+    _logger.info(f"Feature pooling: {feature_type or 'encoder default'}, causal: {args.causal}")
+
     if args.torchcompile:
-        model = torch.compile(model, backend=args.torchcompile, mode=args.torchcompile_mode)
+        feature_model = torch.compile(feature_model, backend=args.torchcompile, mode=args.torchcompile_mode)
 
     # Resolve data config
     data_config = resolve_data_config(vars(args), model=model)
@@ -475,8 +484,6 @@ def main():
         class_map=args.class_map,
     )
 
-    num_classes = args.num_classes or len(train_dataset.classes)
-    _logger.info(f'Number of classes: {num_classes}')
     _logger.info(f'Train samples: {len(train_dataset)}, Eval samples: {len(eval_dataset)}')
 
     # Create data loaders
@@ -513,10 +520,11 @@ def main():
     # Extract features
     _logger.info('Extracting train features...')
     train_features, train_labels = extract_features(
-        model,
+        feature_model,
+        encoder,
         train_loader,
         device,
-        feature_type=args.feature_type,
+        feature_type=feature_type,
         amp=args.amp,
         channels_last=args.channels_last,
         log_interval=args.log_interval,
@@ -526,16 +534,21 @@ def main():
 
     _logger.info('Extracting eval features...')
     eval_features, eval_labels = extract_features(
-        model,
+        feature_model,
+        encoder,
         eval_loader,
         device,
-        feature_type=args.feature_type,
+        feature_type=feature_type,
         amp=args.amp,
         channels_last=args.channels_last,
         log_interval=args.log_interval,
         desc='Eval',
     )
     _logger.info(f'Eval features shape: {eval_features.shape}')
+
+    # timm datasets don't expose a class list, infer the count from the labels when not given
+    num_classes = args.num_classes or int(max(train_labels.max(), eval_labels.max())) + 1
+    _logger.info(f'Number of classes: {num_classes}')
 
     # k-NN classification
     _logger.info(f'Running k-NN classification with k={args.k}...')

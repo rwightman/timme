@@ -7,11 +7,14 @@ import torch.distributed as dist
 import torch.multiprocessing as mp
 
 import timme
+from timme.apps.eval_knn import extract_features
 from timme.data import MultiCropCollator, MultiCropTransform, patchify_image
+from timme.engine.config import TrainConfig
 from timme.engine.data import resolve_local_crop_size
-from timme.engine.device import input_batch_size, input_channels_last, input_to_device
+from timme.engine.device import DeviceEnv, input_batch_size, input_channels_last, input_to_device
+from timme.engine.validate import validate_knn
 from timme.task import LeJEPATask, NEPATask
-from timme.task.eval_task import pool_features
+from timme.task.eval_task import SSLEvalTask, pool_features
 from timme.task.lejepa import SIGReg
 from timme.task.nepa import NEPAFeatureModel, forward_embeddings, patchify, prediction_loss
 
@@ -263,3 +266,67 @@ def test_nepa_pixel_decoder_runs():
     out = task(torch.randn(2, 3, 32, 32))
     assert out['pixel_loss'].dtype == torch.float32
     out['loss'].backward()
+
+
+@pytest.mark.parametrize('name,img_size', [('eva02_tiny_patch14_224', 56), ('vit_small_patch16_dinov3', 64)])
+def test_nepa_rope_coord_aug_train_only(name, img_size):
+    # RoPE coordinate augmentation lives in the encoder's rope module, NEPA picks it up via _pos_embed
+    encoder = timme.create_encoder(name, img_size=img_size, rope_shift_coords=1.0, rope_rescale_coords=2.0)
+    task = NEPATask(encoder, verbose=False)
+    x = torch.randn(2, 3, img_size, img_size)
+    assert not torch.equal(task(x)['loss'], task(x)['loss'])
+    task.eval()
+    assert torch.equal(task(x)['loss'], task(x)['loss'])
+
+
+def test_eval_knn_causal_feature_extraction():
+    encoder = timme.create_encoder('vit_tiny_patch16_224', img_size=32).eval()
+    x = torch.randn(4, 3, 32, 32)
+    loader = torch.utils.data.DataLoader(torch.utils.data.TensorDataset(x, torch.arange(4)), batch_size=2)
+    features, labels = extract_features(
+        NEPAFeatureModel(encoder, causal=True), encoder, loader, torch.device('cpu'), feature_type='avg',
+    )
+    with torch.no_grad():
+        expected = forward_embeddings(encoder, x, is_causal=True)[1][:, encoder.num_prefix_tokens:].mean(1)
+    assert torch.allclose(features, torch.nn.functional.normalize(expected, dim=1), atol=1e-5)
+    assert labels.tolist() == [0, 1, 2, 3]
+
+
+# --- distributed kNN eval
+
+
+def _knn_dist_worker(rank, world_size, init_file, result_file):
+    dist.init_process_group('gloo', init_method=f'file://{init_file}', rank=rank, world_size=world_size)
+    try:
+        cfg = TrainConfig()
+        cfg.loader.prefetcher = False
+        env = DeviceEnv(
+            device=torch.device('cpu'),
+            world_size=world_size,
+            rank=rank,
+            local_rank=rank,
+            distributed=True,
+            amp_autocast=torch.no_grad,
+            loss_scaler=None,
+            model_dtype=None,
+        )
+        eye = torch.eye(2)
+        # Gallery split across ranks: e0 -> class 0, e1 -> class 1
+        gallery = [(eye[rank:rank + 1], torch.tensor([rank]))]
+        # Rank 0 queries are classified correctly, rank 1 queries are all wrong
+        probe = [(eye[0:1].expand(3, 2), torch.full((3,), rank))]
+        eval_task = SSLEvalTask(torch.nn.Identity(), pool='avg', knn_k=1)
+        metrics = validate_knn(eval_task, gallery, probe, env, cfg)
+        if rank == 0:
+            torch.save(metrics, result_file)
+    finally:
+        dist.destroy_process_group()
+
+
+def test_validate_knn_reduces_across_ranks():
+    with tempfile.TemporaryDirectory() as tmp:
+        result_file = os.path.join(tmp, 'result.pt')
+        mp.spawn(_knn_dist_worker, args=(2, os.path.join(tmp, 'init'), result_file), nprocs=2, join=True)
+        metrics = torch.load(result_file)
+    assert metrics['eval_samples'] == 6
+    assert metrics['knn_acc'] == pytest.approx(50.0)

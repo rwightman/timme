@@ -135,6 +135,16 @@ ssl:
   num_local_views: 6    # local views, 96px at 224 (rounded to the patch size), scale (0.05, 0.32)
 ```
 
+RoPE encoders (EVA02, DINOv3, NaFlexViT) support train-time coordinate augmentation
+(as in DINOv3), set through the model config and applied by both SSL tasks. It is
+inactive in eval mode, so kNN eval and exported weights are unaffected:
+
+```yaml
+model:
+  model: vit_small_patch16_dinov3
+  model_kwargs: {rope_rescale_coords: 2.0}  # DINOv3 setting, also rope_shift_coords / rope_jitter_coords
+```
+
 Evaluate checkpoints:
 
 ```bash
@@ -148,9 +158,16 @@ timme-eval-knn \
   --model vit_tiny_patch16_224 \
   --checkpoint output/ssl/model_best.pth.tar \
   --k 1 5 20 100
+
+# NEPA checkpoints, causal attention as in training (avg pooled)
+timme-eval-knn \
+  --data-dir /data/imagenet \
+  --model vit_tiny_patch16_224 \
+  --checkpoint output/ssl/model_best.pth.tar \
+  --causal
 ```
 
-`timme-eval-knn` also uses `timme.create_encoder(...)` and normalizes task,
+`timme-eval-knn` pools with the encoder's default (`--feature-type` overrides it). It also uses `timme.create_encoder(...)` and normalizes task,
 DDP, and `torch.compile` checkpoint wrapper keys before loading into the bare
 encoder. For DDP plus `torch.compile`, the apps apply distributed wrapping before
 task compilation; when gradient checkpointing is enabled, timme disables Dynamo's
