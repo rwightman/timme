@@ -2,9 +2,15 @@
 
 Creates multiple augmented views of each image for contrastive/joint-embedding methods
 like LeJEPA, DINO, SimCLR, etc.
+
+Two batch layouts are produced:
+- ``MultiViewCollator``: same-resolution views stacked as ``[B, V, C, H, W]``.
+- ``MultiCropCollator``: DINO-style global + local crops at two resolutions, as a dict
+  ``{'global': [B, Vg, C, H, W], 'local': [B, Vl, C, h, w]}``. The dict leaves room for
+  extra per-view fields (e.g. iBOT patch masks for the global crops).
 """
 
-from typing import Callable, List
+from typing import Callable, Dict, List, Optional, Sequence, Tuple, Union
 
 import torch
 
@@ -89,3 +95,72 @@ class MultiViewCollator:
 
         targets = torch.tensor(targets)
         return images, targets
+
+
+class MultiCropTransform:
+    """Global + local multi-crop views (DINO, DINOv2/v3, LeJEPA style).
+
+    Global crops are large-scale, full-resolution views; local crops are small-scale, low-resolution
+    views. Separate transform lists allow asymmetric augmentation per view (e.g. DINO's blur /
+    solarize split across the two global crops).
+
+    Args:
+        global_transforms: One transform per global view.
+        local_transforms: One transform per local view, may be empty.
+
+    Example:
+        >>> t = MultiCropTransform([g_t] * 2, [l_t] * 6)
+        >>> views = t(pil_image)  # {'global': [2 tensors], 'local': [6 tensors]}
+    """
+
+    def __init__(
+            self,
+            global_transforms: Sequence[Callable],
+            local_transforms: Sequence[Callable] = (),
+    ):
+        if not global_transforms:
+            raise ValueError("global_transforms cannot be empty")
+        self.global_transforms = list(global_transforms)
+        self.local_transforms = list(local_transforms)
+        self.num_global_views = len(self.global_transforms)
+        self.num_local_views = len(self.local_transforms)
+
+    def __call__(self, img) -> Dict[str, List[torch.Tensor]]:
+        views = {'global': [t(img) for t in self.global_transforms]}
+        if self.local_transforms:
+            views['local'] = [t(img) for t in self.local_transforms]
+        return views
+
+    def __repr__(self):
+        return (
+            f"{self.__class__.__name__}(num_global_views={self.num_global_views}, "
+            f"num_local_views={self.num_local_views})"
+        )
+
+
+class MultiCropCollator:
+    """Collate ``MultiCropTransform`` samples into a dict of view-stacked tensors.
+
+    Returns ``({'global': [B, Vg, C, H, W], 'local': [B, Vl, C, h, w]}, targets)``, ``'local'``
+    is only present when the transform produced local crops.
+    """
+
+    def __call__(self, batch):
+        targets = torch.tensor([target for _, target in batch])
+        images = {
+            k: torch.stack([torch.stack(views[k]) for views, _ in batch])
+            for k in batch[0][0].keys()
+        }
+        return images, targets
+
+
+def split_multicrop_input(
+        input: Union[torch.Tensor, Dict[str, torch.Tensor]],
+) -> Tuple[torch.Tensor, Optional[torch.Tensor]]:
+    """Split a multi-view batch into ``(global [B, Vg, C, H, W], local [B, Vl, C, h, w] or None)``.
+
+    A plain ``[B, V, C, H, W]`` tensor (``MultiViewCollator``) is treated as all global views.
+    """
+    if isinstance(input, dict):
+        return input['global'], input.get('local')
+    return input, None

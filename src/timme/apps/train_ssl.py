@@ -55,6 +55,7 @@ from argparse import ArgumentParser as ConfigArgumentParser
 from datetime import datetime
 from typing import Optional
 
+import torch
 import torch.nn as nn
 import yaml
 
@@ -181,6 +182,8 @@ def create_ssl_task(
             pixel_loss_type=cfg.ssl.nepa_pixel_loss_type,
             norm_pixel_target=not cfg.ssl.nepa_no_norm_pixel_target,
             prefix_bidirectional=cfg.ssl.nepa_prefix_bidirectional,
+            eval_pool=cfg.ssl.nepa_eval_pool,
+            eval_causal=not cfg.ssl.nepa_eval_bidirectional,
             device=device_env.device,
             dtype=device_env.model_dtype,
             verbose=is_primary(device_env),
@@ -202,6 +205,9 @@ def create_ssl_task(
             lamb=cfg.ssl.lejepa_lamb,
             num_slices=cfg.ssl.lejepa_num_slices,
             num_knots=cfg.ssl.lejepa_num_knots,
+            pool=cfg.ssl.lejepa_pool,
+            sync_bn=device_env.distributed and cfg.device.sync_bn,
+            seed=cfg.misc.seed,
             device=device_env.device,
             dtype=device_env.model_dtype,
             verbose=is_primary(device_env),
@@ -223,6 +229,11 @@ def create_ssl_task(
         )
 
     return task
+
+
+def _encoder_patch_size(model: nn.Module) -> Optional[int]:
+    patch_size = getattr(getattr(getattr(model, 'encoder', model), 'patch_embed', None), 'patch_size', None)
+    return patch_size[0] if isinstance(patch_size, (tuple, list)) else patch_size
 
 
 def setup_wandb(cfg: TrainConfig, exp_name: str, device_env: DeviceEnv) -> None:
@@ -324,15 +335,27 @@ def train_ssl(cfg: TrainConfig) -> Optional[float]:
     if ssl_method == 'lejepa':
         if cfg.naflex.naflex_loader:
             raise ValueError('naflex_loader is not supported with lejepa, the multi-view loader is fixed resolution.')
-        # Multi-view methods need special loader that returns [B, V, C, H, W]
+        if cfg.ssl.num_local_views:
+            encoder = getattr(model, 'encoder', model)
+            if hasattr(encoder, 'patch_embed') and getattr(encoder, 'dynamic_img_size', True) is False:
+                raise ValueError(
+                    'Local crops are a different resolution than global views, the encoder must be created with '
+                    'dynamic_img_size=True (model.model_kwargs: {dynamic_img_size: true} in a -c config).'
+                )
+        # Multi-view methods need a multi-crop loader of global (+ local) views
         # Disable prefetcher for multi-view (not compatible)
-        _logger.info(f'Creating multi-view loader for {ssl_method} with {cfg.ssl.num_views} views')
+        _logger.info(
+            f'Creating multi-view loader for {ssl_method} with {cfg.ssl.num_views} global, '
+            f'{cfg.ssl.num_local_views} local views'
+        )
         cfg.loader.prefetcher = False
         loader_train = create_multiview_train_loader(
             ssl_cfg,
             data_config,
             device_env,
             num_views=cfg.ssl.num_views,
+            num_local_views=cfg.ssl.num_local_views,
+            patch_size=_encoder_patch_size(model),
         )
     else:
         # Single-view methods (NEPA, etc.) use standard loader
@@ -423,9 +446,9 @@ def train_ssl(cfg: TrainConfig) -> Optional[float]:
     if cfg.model.torchcompile:
         if cfg.model.grad_checkpointing and device_env.distributed:
             try:
-                import torch._dynamo
+                from torch import _dynamo
 
-                torch._dynamo.config.optimize_ddp = False
+                _dynamo.config.optimize_ddp = False
                 if is_primary(device_env):
                     _logger.info('Disabled DDP Dynamo optimizer for gradient checkpointing.')
             except (ImportError, AttributeError):

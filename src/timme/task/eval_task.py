@@ -91,6 +91,63 @@ class EvalTask(nn.Module):
         raise NotImplementedError
 
 
+def resolve_pool_type(model: nn.Module, pool: Optional[str] = '') -> Optional[str]:
+    """Resolve a feature pooling type, '' / 'default' uses the encoder's ``default_pool_type`` trait.
+
+    Encoder defaults that need head parameters (e.g. 'map' attention pooling) fall back to 'avg', 'token' falls
+    back to 'avg' when the encoder has no class token.
+    """
+    if pool not in ('', 'default'):
+        return pool
+    traits = getattr(getattr(model, 'encoder', model), 'traits', None)
+    default_pool = getattr(traits, 'default_pool_type', 'avg')
+    if default_pool == 'token':
+        has_cls = getattr(traits, 'has_cls_token', getattr(traits, 'num_prefix_tokens', 0) > 0)
+        return 'token' if has_cls else 'avg'
+    return default_pool if default_pool in ('avg', 'max') else 'avg'
+
+
+def pool_features(
+        features: torch.Tensor,
+        model: nn.Module,
+        pool: Optional[str] = '',
+) -> torch.Tensor:
+    """Pool encoder features to ``[B, D]``.
+
+    Args:
+        features: ``[B, N, D]`` tokens (ViT-style), ``[B, C, H, W]`` feature maps (CNN) or already pooled ``[B, D]``.
+        model: Encoder (or classifier / wrapper with ``.encoder``) providing ``traits`` for prefix token handling.
+        pool: 'avg', 'max', 'token' / 'cls' (first token), 'last' (last token), None (no pooling), or '' to use the
+            encoder default (see ``resolve_pool_type``).
+
+    Returns:
+        Pooled features.
+    """
+    if features.dim() == 2:
+        return features
+    pool = resolve_pool_type(model, pool)
+    if features.dim() == 4:
+        # NCHW feature maps (CNN encoders) have no prefix / last token, always global pool
+        return features.amax(dim=(2, 3)) if pool == 'max' else features.mean(dim=(2, 3))
+    if features.dim() != 3:
+        raise ValueError(f"Expected 2D, 3D or 4D features, got shape {features.shape}")
+
+    if pool in ('avg', 'max'):
+        traits = getattr(getattr(model, 'encoder', model), 'traits', None)
+        num_prefix = getattr(traits, 'num_prefix_tokens', 0)
+        include_prefix = getattr(traits, 'pool_include_prefix', False)
+        if num_prefix and not include_prefix:
+            features = features[:, num_prefix:]
+        return features.amax(dim=1) if pool == 'max' else features.mean(dim=1)
+    elif pool == 'last':
+        return features[:, -1]
+    elif pool in ('cls', 'token'):
+        return features[:, 0]
+    elif pool is None:
+        return features
+    raise ValueError(f"Unknown pooling strategy: {pool}")
+
+
 class FeatureEvalModel(nn.Module):
     """Forward wrapper that makes feature extraction compile as __call__."""
 
@@ -325,7 +382,7 @@ class SSLEvalTask(EvalTask):
 
     Args:
         trainable_module: The trainable module from TrainingTask (or EMA version)
-        pool: Pooling strategy for features ('avg', 'last', 'cls', None)
+        pool: Pooling strategy for features ('avg', 'max', 'last', 'cls', None, or '' for the encoder default)
         knn_k: Number of neighbors for KNN evaluation (default: 20)
         knn_temperature: Temperature for weighted KNN voting (default: 0.07)
 
@@ -373,39 +430,8 @@ class SSLEvalTask(EvalTask):
         self._gallery_targets = targets
 
     def _pool_features(self, features: torch.Tensor) -> torch.Tensor:
-        """Apply pooling strategy to features.
-
-        Args:
-            features: Feature tensor, [B, N, D] for ViT-style encoders, [B, C, H, W] for CNN encoders, or [B, D]
-
-        Returns:
-            Pooled features [B, D]
-        """
-        if features.dim() == 2:
-            return features
-
-        if features.dim() == 4:
-            # NCHW feature maps (CNN encoders) have no prefix / last token, always global average pool
-            return features.mean(dim=(2, 3))
-
-        if features.dim() != 3:
-            raise ValueError(f"Expected 2D, 3D or 4D features, got shape {features.shape}")
-
-        if self.pool == 'avg':
-            traits = getattr(getattr(self.model, 'encoder', self.model), 'traits', None)
-            num_prefix = getattr(traits, 'num_prefix_tokens', 0)
-            include_prefix = getattr(traits, 'pool_include_prefix', False)
-            if num_prefix and not include_prefix:
-                features = features[:, num_prefix:]
-            return features.mean(dim=1)
-        elif self.pool == 'last':
-            return features[:, -1]
-        elif self.pool == 'cls':
-            return features[:, 0]
-        elif self.pool is None:
-            return features
-        else:
-            raise ValueError(f"Unknown pooling strategy: {self.pool}")
+        """Pool features to [B, D], see ``pool_features``."""
+        return pool_features(features, self.model, self.pool)
 
     def forward(
             self,

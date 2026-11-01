@@ -15,7 +15,7 @@ from torch.utils.data import DataLoader
 from timm.utils import AverageMeter, accuracy, reduce_tensor
 
 from .config import TrainConfig
-from .device import DeviceEnv, is_primary
+from .device import DeviceEnv, input_channels_last, input_to_device, is_primary
 
 if TYPE_CHECKING:
     from timme.task import EvalTask
@@ -87,11 +87,11 @@ def validate(
             last_batch = batch_idx == last_idx
 
             if not cfg.loader.prefetcher:
-                input = input.to(device=device, dtype=model_dtype)
+                input = input_to_device(input, device, model_dtype)
                 target = target.to(device=device)
 
             if cfg.device.channels_last:
-                input = input.contiguous(memory_format=torch.channels_last)
+                input = input_channels_last(input)
 
             with amp_autocast():
                 if is_ssl and task is not None:
@@ -238,13 +238,13 @@ def validate_with_task(
             last_batch = batch_idx == last_idx
 
             if not cfg.loader.prefetcher:
-                input = input.to(device=device, dtype=model_dtype)
+                input = input_to_device(input, device, model_dtype)
                 target = target.to(device=device)
             else:
                 input = _cast_input(input, input_dtype)
 
             if cfg.device.channels_last:
-                input = input.contiguous(memory_format=torch.channels_last)
+                input = input_channels_last(input)
 
             with amp_autocast():
                 result = eval_task(input, target)
@@ -388,13 +388,13 @@ def validate_knn(
     with torch.inference_mode():
         for input, target in train_loader:
             if not cfg.loader.prefetcher:
-                input = input.to(device=device, dtype=model_dtype)
+                input = input_to_device(input, device, model_dtype)
                 target = target.to(device=device)
             else:
                 input = _cast_input(input, input_dtype)
 
             if cfg.device.channels_last:
-                input = input.contiguous(memory_format=torch.channels_last)
+                input = input_channels_last(input)
 
             with amp_autocast():
                 eval_task(input, target)
@@ -419,13 +419,13 @@ def validate_knn(
     with torch.inference_mode():
         for input, target in val_loader:
             if not cfg.loader.prefetcher:
-                input = input.to(device=device, dtype=model_dtype)
+                input = input_to_device(input, device, model_dtype)
                 target = target.to(device=device)
             else:
                 input = _cast_input(input, input_dtype)
 
             if cfg.device.channels_last:
-                input = input.contiguous(memory_format=torch.channels_last)
+                input = input_channels_last(input)
 
             with amp_autocast():
                 eval_task(input, target)

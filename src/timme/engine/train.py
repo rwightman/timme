@@ -17,7 +17,7 @@ from torch.utils.data import DataLoader
 from timm.utils import AverageMeter, dispatch_clip_grad, reduce_tensor
 
 from .config import TrainConfig
-from .device import DeviceEnv, is_primary
+from .device import DeviceEnv, input_batch_size, input_channels_last, input_to_device, is_primary
 
 _logger = logging.getLogger(__name__)
 
@@ -127,13 +127,13 @@ def train_one_epoch(
         batch_accum_steps = last_accum_steps if batch_idx >= last_batch_idx_to_accum else accum_steps
 
         if not cfg.loader.prefetcher:
-            input = input.to(device=device, dtype=model_dtype)
+            input = input_to_device(input, device, model_dtype)
             target = target.to(device=device)
             if mixup_fn is not None:
                 input, target = mixup_fn(input, target)
 
         if cfg.device.channels_last:
-            input = input.contiguous(memory_format=torch.channels_last)
+            input = input_channels_last(input)
 
         # Multiply by accum steps to get equivalent for full update
         data_time_m.update(batch_accum_steps * (time.time() - data_start_time))
@@ -206,7 +206,7 @@ def train_one_epoch(
                     scaled_loss = scaled_loss * dist_scale
                 _backward(scaled_loss)
         else:
-            global_batch_size = batch_size = input.shape[0]
+            global_batch_size = batch_size = input_batch_size(input)
             if device_env.distributed:
                 global_batch_size *= device_env.world_size
 
@@ -278,7 +278,9 @@ def train_one_epoch(
                     f'Data: {data_time_m.val:.3f} ({data_time_m.avg:.3f})'
                 )
 
-                if cfg.misc.save_images and output_dir and HAS_TORCHVISION:
+                # Only plain image batches, dict (NaFlex / multi-crop) and view-stacked batches are skipped
+                save_images = cfg.misc.save_images and output_dir and HAS_TORCHVISION
+                if save_images and isinstance(input, torch.Tensor) and input.dim() == 4:
                     import os
 
                     torchvision.utils.save_image(

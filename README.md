@@ -121,6 +121,20 @@ timme-train-ssl \
   --ssl.lejepa_lamb 0.02
 ```
 
+Multi-crop (global + local views, DINO-style) is set with `ssl.num_local_views`.
+Local crops are lower resolution, so ViT encoders need `dynamic_img_size`:
+
+```yaml
+# lejepa_multicrop.yaml, run with: timme-train-ssl -c lejepa_multicrop.yaml --data.path /data/imagenet
+model:
+  model: vit_small_patch16_224
+  model_kwargs: {dynamic_img_size: true}
+ssl:
+  ssl_method: lejepa
+  num_views: 2          # global views at the model input size
+  num_local_views: 6    # local views, 96px at 224 (rounded to the patch size), scale (0.05, 0.32)
+```
+
 Evaluate checkpoints:
 
 ```bash

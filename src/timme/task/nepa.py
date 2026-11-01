@@ -4,6 +4,11 @@ NEPA is a self-supervised learning method for Vision Transformers that trains
 the model to predict input embeddings from output embeddings, either at shifted
 positions (predict next token) or same positions.
 
+Prediction targets are the patch embeddings before position embedding. Absolute
+position embeddings are a deterministic function of the token index, including them
+in the target would let the model predict part of every target without looking at
+content. RoPE encoders (as in the paper) have no additive position term either way.
+
 This implementation trains bare timme ViT/EVA-style encoders without requiring
 architecture modifications.
 
@@ -18,8 +23,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 from timm.layers import Mlp, GluMlp, SwiGLU, LayerScale, DropPath
-from timm.data import patchify_image
-from timm.models._manipulate import checkpoint, checkpoint_seq
+from timm.models._manipulate import checkpoint
 from timm.utils import unwrap_model
 from .task import TrainingTask
 from .eval_task import FeatureEvalModel, SSLEvalTask
@@ -45,56 +49,67 @@ def _is_supported_encoder(encoder: nn.Module) -> bool:
     return all(hasattr(encoder, name) for name in ('patch_embed', '_pos_embed', '_forward_features'))
 
 
+def _check_no_patch_drop(encoder: nn.Module) -> None:
+    patch_drop = getattr(encoder, 'patch_drop', None)
+    if getattr(patch_drop, 'prob', 0.) > 0:
+        raise ValueError(
+            'NEPA predicts patch tokens in raster order, patch dropout (patch_drop_rate > 0) breaks the '
+            'next-token targets and is not supported.'
+        )
+
+
 def prediction_loss(
-        h_in: torch.Tensor,
+        target: torch.Tensor,
         h_out: torch.Tensor,
         shift: bool = True,
         num_prefix_tokens: int = 0,
 ) -> torch.Tensor:
     """NEPA prediction loss - negative cosine similarity between embeddings.
 
-    Computes the similarity between input embeddings (target) and output
+    Computes the similarity between target patch embeddings and output
     embeddings (prediction), optionally with a position shift for next-token
     prediction.
 
     Args:
-        h_in: Input embeddings [B, N, D] (target, will be detached)
-        h_out: Output embeddings [B, N, D] (prediction)
-        shift: If True, compare h_out[:, :-1] with h_in[:, 1:] (predict next).
+        target: Target patch embeddings [B, N_patches, D] (will be detached)
+        h_out: Output embeddings [B, num_prefix_tokens + N_patches, D] (prediction)
+        shift: If True, compare h_out[:, :-1] with target[:, 1:] (predict next).
                If False, compare at same positions.
-        num_prefix_tokens: Number of prefix tokens (CLS, register, etc.) to exclude
-                          from the loss computation. These tokens have no spatial
-                          relationship to adjacent patch tokens.
+        num_prefix_tokens: Number of prefix tokens (CLS, register, etc.) at the start of h_out,
+                          excluded from the loss. These tokens have no spatial relationship
+                          to adjacent patch tokens.
 
     Returns:
         Scalar loss (negative cosine similarity, lower is better)
     """
-    # Detach target to prevent gradient flow
-    h_in = h_in.detach()
-
-    # Exclude prefix tokens (CLS, register, etc.) - they have no spatial relationship
-    # to adjacent patch tokens, so shifted prediction doesn't make sense for them
-    if num_prefix_tokens > 0:
-        h_in = h_in[:, num_prefix_tokens:, :]
-        h_out = h_out[:, num_prefix_tokens:, :]
+    # Stop-gradient on the target
+    target = target.detach()
+    h_out = h_out[:, num_prefix_tokens:, :]
 
     if shift:
-        # Predict next position: output[t] predicts input[t+1]
-        prediction = h_out[:, :-1, :]  # Predictions
-        target = h_in[:, 1:, :]  # Targets (shifted)
+        # Predict next position: output[t] predicts target[t+1]
+        prediction = h_out[:, :-1, :]
+        target = target[:, 1:, :]
     else:
         # Same position prediction
         prediction = h_out
-        target = h_in
 
-    # L2 normalize
-    prediction = F.normalize(prediction, dim=-1)
-    target = F.normalize(target, dim=-1)
+    # L2 normalize in float32, low precision normalization / reduction adds noise to a loss near -1
+    prediction = F.normalize(prediction.float(), dim=-1)
+    target = F.normalize(target.float(), dim=-1)
 
     # Negative cosine similarity (mean over all positions and batches)
     loss = -(prediction * target).sum(dim=-1).mean()
 
     return loss
+
+
+def patchify(images: torch.Tensor, patch_size: int) -> torch.Tensor:
+    """Patchify a batch of images [B, C, H, W] to [B, N_patches, P * P * C] (raster order, P-P-C flat layout)."""
+    B, C, H, W = images.shape
+    nh, nw = H // patch_size, W // patch_size
+    patches = images.reshape(B, C, nh, patch_size, nw, patch_size).permute(0, 2, 4, 3, 5, 1)
+    return patches.reshape(B, nh * nw, patch_size * patch_size * C)
 
 
 def pixel_prediction_loss(
@@ -118,21 +133,9 @@ def pixel_prediction_loss(
     Returns:
         Scalar loss
     """
-    B = images.shape[0]
-
-    # Patchify images to get target patches
-    # patchify_image works on single images, so we loop (or could batch)
-    patches_list = []
-    for i in range(B):
-        patches, _, _ = patchify_image(
-            images[i],
-            (patch_size, patch_size),
-            pad=False,
-            include_info=True,
-            flatten_patches=True,
-        )
-        patches_list.append(patches)
-    target = torch.stack(patches_list, dim=0)  # [B, N_patches, patch_pixels]
+    # Patchify images to get target patches [B, N_patches, patch_pixels], loss in float32
+    target = patchify(images.float(), patch_size)
+    pixel_pred = pixel_pred.float()
 
     # Shift to get next-patch targets
     # pixel_pred[t] predicts patch[t+1], so target is patches[1:]
@@ -358,30 +361,128 @@ def create_causal_mask(
     return mask.float().masked_fill(mask, float('-inf')).to(dtype)
 
 
+def build_attn_mask(
+        encoder: nn.Module,
+        x: torch.Tensor,
+        causal: bool,
+        prefix_bidirectional: bool = False,
+) -> Tuple[Optional[torch.Tensor], bool]:
+    """Resolve NEPA attention masking for an image batch as ``(attn_mask, is_causal)``.
+
+    Non-causal needs no mask, fully causal uses the fast ``is_causal`` path, and causal with bidirectional
+    prefix tokens needs an explicit mask.
+    """
+    if not causal:
+        return None, False
+    if not prefix_bidirectional:
+        return None, True
+    H, W = encoder.patch_embed.dynamic_feat_size((x.shape[2], x.shape[3]))
+    num_prefix = getattr(encoder, 'num_prefix_tokens', 1)
+    attn_mask = create_causal_mask(
+        num_prefix + H * W,
+        x.device,
+        x.dtype,
+        num_prefix_tokens=num_prefix,
+        prefix_bidirectional=prefix_bidirectional,
+    )
+    return attn_mask, False
+
+
+def forward_embeddings(
+        encoder: nn.Module,
+        x: torch.Tensor,
+        attn_mask: Optional[torch.Tensor] = None,
+        is_causal: bool = False,
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    """Run a timme ViT/EVA encoder, returning NEPA targets and outputs.
+
+    Args:
+        encoder: timme ViT/EVA-style encoder.
+        x: Input images [B, C, H, W].
+        attn_mask: Optional additive attention mask.
+        is_causal: Use causal attention.
+
+    Returns:
+        Tuple of:
+            - target embeddings: patch embeddings before position embedding / prefix tokens [B, N_patches, D]
+            - output embeddings: after transformer blocks + final norm [B, num_prefix + N_patches, D]
+    """
+    x = encoder.patch_embed(x)
+    # Content-only targets, see module docstring. Dynamic size patch embeds output NHWC.
+    target_embeddings = x.flatten(1, 2) if x.dim() == 4 else x
+
+    pos_result = encoder._pos_embed(x)
+    rot_pos_embed = None
+    if isinstance(pos_result, tuple):
+        x, rot_pos_embed = pos_result
+    else:
+        x = pos_result
+    x = encoder.norm_pre(x)
+
+    do_checkpointing = getattr(encoder, 'grad_checkpointing', False) and not torch.jit.is_scripting()
+    rope_mixed = getattr(encoder, 'rope_mixed', False)
+    blk_kwargs = {}
+    if attn_mask is not None or is_causal:
+        blk_kwargs.update(attn_mask=attn_mask, is_causal=is_causal)
+    for i, blk in enumerate(encoder.blocks):
+        if rot_pos_embed is not None:
+            blk_kwargs['rope'] = rot_pos_embed[i] if rope_mixed else rot_pos_embed
+        if do_checkpointing:
+            x = checkpoint(blk, x, **blk_kwargs)
+        else:
+            x = blk(x, **blk_kwargs)
+
+    return target_embeddings, encoder.norm(x)
+
+
+class NEPAFeatureModel(FeatureEvalModel):
+    """Feature extraction for NEPA kNN eval using the training attention pattern.
+
+    A causally trained encoder sees out-of-distribution attention when run bidirectionally, by default eval uses
+    the same causal mask as training.
+
+    Args:
+        model: The timme ViT/EVA encoder (or classifier / wrapper with an encoder).
+        causal: Use causal attention.
+        prefix_bidirectional: Prefix tokens attend bidirectionally (match training).
+    """
+
+    def __init__(
+            self,
+            model: nn.Module,
+            causal: bool = True,
+            prefix_bidirectional: bool = False,
+    ):
+        super().__init__(model)
+        self.encoder = _resolve_encoder(model)
+        self.causal = causal
+        self.prefix_bidirectional = prefix_bidirectional
+
+    def forward(self, input: torch.Tensor) -> torch.Tensor:
+        attn_mask, is_causal = build_attn_mask(self.encoder, input, self.causal, self.prefix_bidirectional)
+        return forward_embeddings(self.encoder, input, attn_mask=attn_mask, is_causal=is_causal)[1]
+
+
 class NEPATrainableModule(nn.Module):
     """Trainable module wrapper for NEPA training with timme ViT/EVA encoders.
 
-    Wraps a timm Vision Transformer to provide access to both input embeddings
-    (after patch embedding + position embedding) and output embeddings (after
+    Wraps a timme Vision Transformer to provide access to both target embeddings
+    (patch embeddings before position embedding) and output embeddings (after
     transformer blocks) needed for NEPA's prediction loss.
 
     Optionally includes a pixel decoder for hybrid embedding + pixel prediction.
 
-    Uses the model's forward_intermediates() method with return_input_embeddings
-    for clean integration without replicating forward logic.
-
-    Compatible with:
-        - vision_transformer.py (VisionTransformer, VisionTransformerDistilled, etc.)
-        - eva.py (Eva, etc.)
-        - Other ViTs with forward_intermediates() supporting return_input_embeddings
+    Compatible with timme encoders exposing patch_embed / _pos_embed / blocks / norm:
+        - vision_transformer.py
+        - eva.py (incl. RoPE variants)
 
     Args:
         model: A timme ViT/EVA-style encoder
         pixel_decoder: Optional PixelDecoder for pixel prediction
         causal: If True, use causal masking to prevent attending to future tokens.
                 Required for next-token prediction (shift=True in NEPATask).
-        prefix_bidirectional: If True (default), prefix tokens (CLS, registers) can attend
-                to each other bidirectionally while patches remain causal. If False,
+        prefix_bidirectional: If True, prefix tokens (CLS, registers) can attend
+                to each other bidirectionally while patches remain causal. If False (default),
                 fully causal masking is applied to all tokens.
 
     Attributes:
@@ -405,56 +506,12 @@ class NEPATrainableModule(nn.Module):
                 f"Model {model.__class__.__name__} must expose a timme ViT/EVA-style encoder with "
                 "'patch_embed', '_pos_embed', and '_forward_features'."
             )
+        _check_no_patch_drop(encoder)
         self.model = model
         self.encoder = encoder
         self.pixel_decoder = pixel_decoder
         self.causal = causal
         self.prefix_bidirectional = prefix_bidirectional
-
-    def _forward_embeddings(
-            self,
-            x: torch.Tensor,
-            attn_mask: Optional[torch.Tensor] = None,
-            is_causal: bool = False,
-    ) -> Tuple[torch.Tensor, torch.Tensor]:
-        encoder = self.encoder
-        x = encoder.patch_embed(x)
-        pos_result = encoder._pos_embed(x)
-        rot_pos_embed = None
-        if isinstance(pos_result, tuple):
-            x, rot_pos_embed = pos_result
-        else:
-            x = pos_result
-
-        if not isinstance(pos_result, tuple) and hasattr(encoder, 'patch_drop') and encoder.patch_drop is not None:
-            x = encoder.patch_drop(x)
-        x = encoder.norm_pre(x)
-        input_embeddings = x
-
-        do_checkpointing = getattr(encoder, 'grad_checkpointing', False) and not torch.jit.is_scripting()
-        if rot_pos_embed is not None or hasattr(encoder, 'rope_mixed'):
-            if getattr(encoder, 'rope_mixed', False) and rot_pos_embed is not None:
-                for i, blk in enumerate(encoder.blocks):
-                    rope = rot_pos_embed[i]
-                    if do_checkpointing:
-                        x = checkpoint(blk, x, rope=rope, attn_mask=attn_mask, is_causal=is_causal)
-                    else:
-                        x = blk(x, rope=rope, attn_mask=attn_mask, is_causal=is_causal)
-            else:
-                for blk in encoder.blocks:
-                    if do_checkpointing:
-                        x = checkpoint(blk, x, rope=rot_pos_embed, attn_mask=attn_mask, is_causal=is_causal)
-                    else:
-                        x = blk(x, rope=rot_pos_embed, attn_mask=attn_mask, is_causal=is_causal)
-        elif attn_mask is not None or is_causal:
-            for blk in encoder.blocks:
-                x = blk(x, attn_mask=attn_mask, is_causal=is_causal)
-        elif do_checkpointing:
-            x = checkpoint_seq(encoder.blocks, x)
-        else:
-            x = encoder.blocks(x)
-
-        return input_embeddings, encoder.norm(x)
 
     def forward(
             self,
@@ -468,36 +525,12 @@ class NEPATrainableModule(nn.Module):
         Returns:
             Dictionary containing:
                 - 'output_embeddings': After transformer blocks + norm [B, N, D]
-                - 'input_embeddings': After pos embed, before blocks [B, N, D]
+                - 'target_embeddings': Patch embeddings before position embedding [B, N_patches, D]
                 - 'pixel_pred': Predicted pixels [B, N_patches-1, patch_pixels] (if decoder enabled)
         """
-        # Determine masking strategy:
-        # - If not causal, no masking needed
-        # - If causal and prefix_bidirectional=False, use fast is_causal flag
-        # - If causal and prefix_bidirectional=True, need custom mask for bidirectional prefix
-        attn_mask = None
-        is_causal = False
-
-        if self.causal:
-            if not self.prefix_bidirectional:
-                # Use fast is_causal path (fully causal, no special prefix handling)
-                is_causal = True
-            else:
-                # Need custom mask for bidirectional prefix attention
-                patch_embed = self.encoder.patch_embed
-                H, W = patch_embed.dynamic_feat_size((x.shape[2], x.shape[3]))
-                num_patches = H * W
-                num_prefix = getattr(self.encoder, 'num_prefix_tokens', 1)
-                seq_len = num_prefix + num_patches
-                attn_mask = create_causal_mask(
-                    seq_len,
-                    x.device,
-                    x.dtype,
-                    num_prefix_tokens=num_prefix,
-                    prefix_bidirectional=self.prefix_bidirectional,
-                )
-
-        input_embeddings, output_embeddings = self._forward_embeddings(
+        attn_mask, is_causal = build_attn_mask(self.encoder, x, self.causal, self.prefix_bidirectional)
+        target_embeddings, output_embeddings = forward_embeddings(
+            self.encoder,
             x,
             attn_mask=attn_mask,
             is_causal=is_causal,
@@ -505,7 +538,7 @@ class NEPATrainableModule(nn.Module):
 
         output = {
             'output_embeddings': output_embeddings,
-            'input_embeddings': input_embeddings,
+            'target_embeddings': target_embeddings,
         }
 
         if self.pixel_decoder is not None:
@@ -537,9 +570,12 @@ class NEPATask(TrainingTask):
         pixel_loss_weight: Weight for pixel prediction loss (default: 1.0)
         pixel_loss_type: Pixel loss type ('mse' or 'l1')
         norm_pixel_target: Normalize pixel targets per-patch
-        prefix_bidirectional: If True (default), prefix tokens (CLS, registers) can attend
-            to each other bidirectionally while patches remain causal. If False, fully
+        prefix_bidirectional: If True, prefix tokens (CLS, registers) can attend
+            to each other bidirectionally while patches remain causal. If False (default), fully
             causal masking is applied to all tokens including prefix.
+        eval_pool: kNN eval feature pooling, 'avg' (patch tokens) or 'last' (last token, which sees the whole
+            image under causal attention).
+        eval_causal: Run kNN eval with the training causal mask (only applies when shift=True).
         device: Device for task components
         dtype: Data type for task components
         verbose: Whether to log task configuration
@@ -579,6 +615,8 @@ class NEPATask(TrainingTask):
             pixel_loss_type: str = 'mse',
             norm_pixel_target: bool = True,
             prefix_bidirectional: bool = False,
+            eval_pool: str = 'avg',
+            eval_causal: bool = True,
             device: Optional[torch.device] = None,
             dtype: Optional[torch.dtype] = None,
             verbose: bool = True,
@@ -590,8 +628,12 @@ class NEPATask(TrainingTask):
             raise TypeError(
                 f"NEPATask requires a timme ViT/EVA-style encoder, got {model.__class__.__name__}."
             )
+        if eval_pool not in ('avg', 'last'):
+            raise ValueError(f"eval_pool must be 'avg' or 'last', got {eval_pool!r}")
 
         self.shift = shift
+        self.eval_pool = eval_pool
+        self.eval_causal = shift and eval_causal
         self.pixel_loss_weight = pixel_loss_weight
         self.pixel_loss_type = pixel_loss_type
         self.norm_pixel_target = norm_pixel_target
@@ -626,13 +668,21 @@ class NEPATask(TrainingTask):
                 pixel_info += f", pixel_weight={pixel_loss_weight}"
             _logger.info(
                 f"NEPATask: shift={shift}, causal={shift}, prefix_bidirectional={prefix_bidirectional}, "
-                f"num_prefix_tokens={self._num_prefix_tokens}{pixel_info}, model={encoder.__class__.__name__}"
+                f"num_prefix_tokens={self._num_prefix_tokens}{pixel_info}, eval_pool={eval_pool}, "
+                f"eval_causal={self.eval_causal}, model={encoder.__class__.__name__}"
             )
 
     @property
     def pixel_decoder(self) -> Optional[PixelDecoder]:
         """Access the pixel decoder (if present)."""
         return unwrap_model(self.trainable_module).pixel_decoder
+
+    def _feature_model(self, module: nn.Module) -> NEPAFeatureModel:
+        return NEPAFeatureModel(
+            unwrap_model(module).model,
+            causal=self.eval_causal,
+            prefix_bidirectional=self.prefix_bidirectional,
+        )
 
     def get_eval_task(self, use_ema: bool = True) -> SSLEvalTask:
         """Get evaluation task for feature extraction.
@@ -641,15 +691,13 @@ class NEPATask(TrainingTask):
             use_ema: If True and EMA exists, use EMA weights for evaluation
 
         Returns:
-            SSLEvalTask configured for NEPA (last token pooling for causal models)
+            SSLEvalTask extracting features with the training attention pattern (causal unless eval_causal=False)
         """
-        if use_ema and self.has_ema():
-            module = self.get_eval_model(ema=True)
-        else:
-            module = getattr(self, 'eval_feature_model', None)
-            if module is None:
-                module = self.get_trainable_module(use_ema=False)
-        return SSLEvalTask(module, pool='last')
+        ema = use_ema and self.has_ema()
+        module = getattr(self, 'eval_feature_model_ema' if ema else 'eval_feature_model', None)
+        if module is None:
+            module = self._feature_model(self.get_trainable_module(ema=ema))
+        return SSLEvalTask(module, pool=self.eval_pool)
 
     def compile(
             self,
@@ -660,9 +708,8 @@ class NEPATask(TrainingTask):
         """Compile the DDP/train wrapper and keep a compiled eval encoder path."""
         trainable = self.get_trainable_module()
         self._maybe_disable_ddp_dynamo_optimizer(trainable)
-        raw_trainable = unwrap_model(trainable)
         self.eval_feature_model = torch.compile(
-            FeatureEvalModel(raw_trainable.model),
+            self._feature_model(trainable),
             backend=backend,
             mode=mode,
             **compile_kwargs,
@@ -674,6 +721,23 @@ class NEPATask(TrainingTask):
             **compile_kwargs,
         )
         return self.trainable_module
+
+    def compile_ema(
+            self,
+            backend: str = 'inductor',
+            mode: Optional[str] = None,
+            **compile_kwargs,
+    ) -> Optional[nn.Module]:
+        """Compile the EMA eval model and its NEPA feature extraction path."""
+        if super().compile_ema(backend=backend, mode=mode, **compile_kwargs) is None:
+            return None
+        self.eval_feature_model_ema = torch.compile(
+            self._feature_model(self.get_trainable_module(ema=True)),
+            backend=backend,
+            mode=mode,
+            **compile_kwargs,
+        )
+        return self.eval_model_ema
 
     def forward(
             self,
@@ -692,16 +756,16 @@ class NEPATask(TrainingTask):
                 - 'embed_loss': Embedding prediction loss
                 - 'pixel_loss': Pixel prediction loss (if decoder enabled)
                 - 'output': Output embeddings [B, N, D]
-                - 'input_embeddings': Input embeddings [B, N, D]
+                - 'target_embeddings': Target patch embeddings [B, N_patches, D]
         """
         result = self.trainable_module(input)
 
         output_embeddings = result['output_embeddings']
-        input_embeddings = result['input_embeddings']
+        target_embeddings = result['target_embeddings']
 
         # Embedding prediction loss (excluding prefix tokens which have no spatial relationship)
         embed_loss = prediction_loss(
-            input_embeddings,
+            target_embeddings,
             output_embeddings,
             shift=self.shift,
             num_prefix_tokens=self._num_prefix_tokens,
@@ -726,7 +790,7 @@ class NEPATask(TrainingTask):
             'loss': total_loss,
             'embed_loss': embed_loss,
             'output': output_embeddings,
-            'input_embeddings': input_embeddings,
+            'target_embeddings': target_embeddings,
         }
         if pixel_loss is not None:
             output['pixel_loss'] = pixel_loss

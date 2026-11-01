@@ -60,6 +60,9 @@ from .config import (
 from .device import (
     DeviceEnv,
     device_synchronize,
+    input_batch_size,
+    input_channels_last,
+    input_to_device,
     is_primary,
     setup_device,
     synchronize,
@@ -147,6 +150,9 @@ __all__ = [
     'DeviceEnv',
     'setup_device',
     'is_primary',
+    'input_batch_size',
+    'input_channels_last',
+    'input_to_device',
     'synchronize',
     'device_synchronize',
     # Model

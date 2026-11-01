@@ -299,7 +299,13 @@ class SSLConfig:
     """Self-supervised learning configuration."""
 
     ssl_method: Optional[str] = None  # 'nepa', 'lejepa'
-    num_views: int = 2  # Number of augmented views for multi-view SSL methods (LeJEPA, DINO, etc.)
+    # Multi-view / multi-crop views (LeJEPA, DINO, etc.)
+    num_views: int = 2  # Number of global (full resolution) views
+    num_local_views: int = 0  # Number of local (low resolution) crops, 0 disables multi-crop
+    # Global crop RandomResizedCrop scale, None uses augment.scale or, with local views, (local_crop_scale[1], 1.0)
+    global_crop_scale: Optional[Tuple[float, float]] = None
+    local_crop_scale: Tuple[float, float] = (0.05, 0.32)
+    local_crop_size: Optional[int] = None  # None scales 96 / 224 of the global size, rounded to the patch size
     # NEPA specific
     nepa_no_shift: bool = False
     nepa_pixel_decoder: bool = False
@@ -314,6 +320,8 @@ class SSLConfig:
     nepa_prefix_bidirectional: bool = (
         False  # If True, prefix tokens (CLS, reg) attend bidirectionally (slower custom mask)
     )
+    nepa_eval_pool: str = 'avg'  # Feature pooling for kNN eval, 'avg' or 'last'
+    nepa_eval_bidirectional: bool = False  # Run kNN eval with full attention instead of the training causal mask
     # LeJEPA specific
     lejepa_proj_dim: int = 128
     lejepa_proj_hidden: int = 2048
@@ -321,6 +329,7 @@ class SSLConfig:
     lejepa_lamb: float = 0.02
     lejepa_num_slices: int = 256
     lejepa_num_knots: int = 17
+    lejepa_pool: str = ''  # Embedding pooling for train and eval, '' uses the encoder default_pool_type
     # SSL evaluation (feature-based: knn, retrieval, prototype, etc.)
     ssl_eval_metric: str = 'loss'  # 'loss', 'knn', 'retrieval', 'prototype'
     ssl_eval_interval: int = 5  # Run feature-based eval every N epochs

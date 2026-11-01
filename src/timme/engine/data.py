@@ -14,6 +14,8 @@ from timme.data import (
     AugMixDataset,
     FastCollateMixup,
     Mixup,
+    MultiCropCollator,
+    MultiCropTransform,
     MultiLabelTarget,
     MultiViewCollator,
     MultiViewTransform,
@@ -504,17 +506,37 @@ def create_eval_loader(
     return loader
 
 
+def resolve_local_crop_size(
+        global_size: int,
+        local_crop_size: Optional[int] = None,
+        patch_size: Optional[int] = None,
+) -> int:
+    """Resolve the local crop size for multi-crop SSL.
+
+    Defaults to the DINO ratio of 96 / 224 of the global crop size, rounded to a multiple of the patch
+    size (96 for patch 16, 98 for patch 14 at 224).
+    """
+    if local_crop_size:
+        return local_crop_size
+    size = global_size * 96 / 224
+    if patch_size:
+        return max(1, round(size / patch_size)) * patch_size
+    return round(size)
+
+
 def create_multiview_train_loader(
         cfg: TrainConfig,
         data_config: Dict[str, Any],
         device_env: DeviceEnv,
         num_views: int = 2,
+        num_local_views: int = 0,
+        patch_size: Optional[int] = None,
 ) -> DataLoader:
-    """Create training data loader for multi-view SSL methods.
+    """Create training data loader for multi-view / multi-crop SSL methods.
 
-    Creates a loader that returns batches of shape [B, V, C, H, W] where
-    V is the number of augmented views per image. Each view is created
-    by applying the same augmentation pipeline with different random seeds.
+    Produces ``num_views`` global views at the model input size and ``num_local_views`` local crops at a
+    lower resolution (DINO-style multi-crop). Each view applies an independently sampled augmentation.
+    Crop scales and the local crop size come from ``cfg.ssl``.
 
     Used for methods like LeJEPA, DINO, SimCLR that require multiple views.
 
@@ -522,17 +544,19 @@ def create_multiview_train_loader(
         cfg: Training configuration.
         data_config: Data configuration from model (input_size, mean, std, etc.).
         device_env: Device environment.
-        num_views: Number of augmented views per image.
+        num_views: Number of global views per image.
+        num_local_views: Number of local crops per image.
+        patch_size: Encoder patch size, used to round the default local crop size.
 
     Returns:
-        DataLoader that yields (images, targets) where images is [B, V, C, H, W].
+        DataLoader that yields ``(images, targets)`` where images is a dict with ``'global'``
+        ``[B, Vg, C, H, W]`` and, if local views are enabled, ``'local'`` ``[B, Vl, C, h, w]``.
 
     Example::
 
-        loader = create_multiview_train_loader(cfg, data_config, device_env, num_views=2)
+        loader = create_multiview_train_loader(cfg, data_config, device_env, num_views=2, num_local_views=6)
         for images, targets in loader:
-            # images: [B, V, C, H, W]
-            # targets: [B]
+            # images['global']: [B, 2, C, H, W], images['local']: [B, 6, C, h, w]
             pass
     """
     # Create dataset (without transform - we'll set it below)
@@ -543,14 +567,12 @@ def create_multiview_train_loader(
     if cfg.augment.no_aug or not train_interpolation:
         train_interpolation = data_config['interpolation']
 
-    # Create transform kwargs (same for all views)
+    # Create transform kwargs (shared by global and local views)
     input_size = data_config['input_size']
     transform_kwargs = dict(
-        input_size=input_size,
         is_training=True,
         no_aug=cfg.augment.no_aug,
         train_crop_mode=cfg.augment.train_crop_mode,
-        scale=cfg.augment.scale,
         ratio=cfg.augment.ratio,
         hflip=cfg.augment.hflip,
         vflip=cfg.augment.vflip,
@@ -568,32 +590,50 @@ def create_multiview_train_loader(
         use_prefetcher=False,  # Multi-view doesn't use prefetcher
     )
 
-    # Create multiple transforms (same config, different random seeds)
-    transforms = [create_transform(**transform_kwargs) for _ in range(num_views)]
-    dataset_train.transform = MultiViewTransform(transforms)
+    # Global and local scale ranges meet at the local upper bound (DINO / DINOv2 convention) unless set
+    global_scale = cfg.ssl.global_crop_scale
+    if global_scale is None:
+        global_scale = (cfg.ssl.local_crop_scale[1], 1.0) if num_local_views else cfg.augment.scale
+    global_transforms = [
+        create_transform(input_size=input_size, scale=global_scale, **transform_kwargs)
+        for _ in range(num_views)
+    ]
+    local_transforms = []
+    local_size = None
+    if num_local_views:
+        local_size = resolve_local_crop_size(input_size[-1], cfg.ssl.local_crop_size, patch_size)
+        local_transforms = [
+            create_transform(input_size=local_size, scale=cfg.ssl.local_crop_scale, **transform_kwargs)
+            for _ in range(num_local_views)
+        ]
+    dataset_train.transform = MultiCropTransform(global_transforms, local_transforms)
 
     # Sampler setup
     sampler = None
     if device_env.distributed:
         sampler = torch.utils.data.distributed.DistributedSampler(dataset_train)
 
-    # Create loader with multi-view collator
+    # Create loader with multi-crop collator
     loader = DataLoader(
         dataset_train,
         batch_size=cfg.loader.batch_size,
         shuffle=(sampler is None),
         sampler=sampler,
         num_workers=cfg.loader.workers,
-        collate_fn=MultiViewCollator(),
+        collate_fn=MultiCropCollator(),
         pin_memory=cfg.loader.pin_mem,
         drop_last=True,
         persistent_workers=cfg.loader.workers > 0,
     )
 
     if is_primary(device_env):
+        local_info = (
+            f', {num_local_views} local views at {local_size} scale={tuple(cfg.ssl.local_crop_scale)}'
+            if num_local_views else ''
+        )
         _logger.info(
-            f'Created multi-view train loader: {num_views} views, '
-            f'batch_size={cfg.loader.batch_size}, input_size={input_size}'
+            f'Created multi-view train loader: {num_views} global views at {input_size} '
+            f'scale={tuple(global_scale)}{local_info}, batch_size={cfg.loader.batch_size}'
         )
 
     return loader

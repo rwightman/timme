@@ -11,14 +11,17 @@ Reference:
 """
 
 import logging
-from typing import Dict, Optional
+from typing import Dict, Optional, Union
 
 import torch
+import torch.distributed as dist
 import torch.nn as nn
+from timm.layers import convert_sync_batchnorm
 from timm.utils import unwrap_model
 
+from timme.data import split_multicrop_input
 from .task import TrainingTask
-from .eval_task import FeatureEvalModel, SSLEvalTask
+from .eval_task import FeatureEvalModel, SSLEvalTask, pool_features
 
 _logger = logging.getLogger(__name__)
 
@@ -27,6 +30,12 @@ def _forward_features(model: nn.Module, input: torch.Tensor) -> torch.Tensor:
     if hasattr(model, 'forward_features'):
         return model.forward_features(input)
     return model(input)
+
+
+def _all_reduce_mean(x: torch.Tensor) -> torch.Tensor:
+    """Differentiable mean across ranks (the backward sums gradients, which DDP's grad averaging expects)."""
+    from torch.distributed.nn.functional import all_reduce
+    return all_reduce(x, op=dist.ReduceOp.SUM) / dist.get_world_size()
 
 
 class SIGReg(nn.Module):
@@ -39,10 +48,16 @@ class SIGReg(nn.Module):
     characteristic function to the theoretical Gaussian characteristic function
     along random 1D projections.
 
+    Following the reference implementation, the test is computed in float32 over the global batch: the empirical
+    characteristic function is averaged across distributed ranks and the slice directions are drawn from a
+    step-seeded generator so every rank tests the same directions.
+
     Args:
         num_knots: Number of quadrature points for numerical integration (default: 17)
         num_slices: Number of random 1D projections for slicing (default: 256)
         t_max: Maximum integration bound (default: 3.0)
+        seed: Base seed for the per-step slice directions, must match across ranks.
+        distributed: Reduce the statistic over all ranks when torch.distributed is initialized.
 
     Example:
         >>> sigreg = SIGReg(num_slices=256)
@@ -55,9 +70,15 @@ class SIGReg(nn.Module):
             num_knots: int = 17,
             num_slices: int = 256,
             t_max: float = 3.0,
+            seed: int = 0,
+            distributed: bool = True,
     ):
         super().__init__()
         self.num_slices = num_slices
+        self.seed = seed
+        self.distributed = distributed
+        self.step = 0
+        self._generator: Optional[torch.Generator] = None
 
         # Quadrature weights for trapezoidal integration on [0, t_max]
         # We use symmetry of ECF to integrate on [0, t_max] and double
@@ -69,9 +90,18 @@ class SIGReg(nn.Module):
         # Gaussian characteristic function: exp(-t^2 / 2)
         phi_gaussian = torch.exp(-t.square() / 2.0)
 
-        self.register_buffer("t", t)
-        self.register_buffer("phi_gaussian", phi_gaussian)
-        self.register_buffer("weights", weights * phi_gaussian)
+        self.register_buffer("t", t, persistent=False)
+        self.register_buffer("phi_gaussian", phi_gaussian, persistent=False)
+        self.register_buffer("weights", weights * phi_gaussian, persistent=False)
+
+    def _slice_directions(self, dim: int, device: torch.device) -> torch.Tensor:
+        """Unit-norm random directions [dim, num_slices], identical across ranks for a given step."""
+        if self._generator is None or self._generator.device != device:
+            self._generator = torch.Generator(device=device)
+        self._generator.manual_seed(self.seed + self.step)
+        self.step += 1
+        A = torch.randn(dim, self.num_slices, device=device, dtype=torch.float32, generator=self._generator)
+        return A / A.norm(p=2, dim=0, keepdim=True)
 
     def forward(self, proj: torch.Tensor) -> torch.Tensor:
         """Compute SIGReg loss.
@@ -81,33 +111,36 @@ class SIGReg(nn.Module):
                   where V is number of views, B is batch size
 
         Returns:
-            Scalar loss value
+            Scalar loss value (test statistic averaged over views and slices)
         """
         # Handle both [V, B, D] and [B, D] inputs
         if proj.dim() == 2:
             proj = proj.unsqueeze(0)
 
-        # Random projection directions (normalized)
-        A = torch.randn(proj.size(-1), self.num_slices, device=proj.device, dtype=proj.dtype)
-        A = A / A.norm(p=2, dim=0, keepdim=True)
+        # The statistic measures O(1/sqrt(N)) deviations of cos / sin means, too fine for low precision
+        with torch.autocast(device_type=proj.device.type, enabled=False):
+            proj = proj.float()
+            A = self._slice_directions(proj.size(-1), proj.device)
 
-        # Project onto random directions: [V, B, num_slices]
-        x_proj = proj @ A
+            # Project onto random directions and evaluate at quadrature points: [V, B, num_slices, num_knots]
+            x_t = (proj @ A).unsqueeze(-1) * self.t.float()
 
-        # Compute empirical characteristic function at quadrature points
-        # x_t: [V, B, num_slices, num_knots]
-        x_t = x_proj.unsqueeze(-1) * self.t
+            # ECF components E[cos(tx)] and E[sin(tx)], averaged over the batch: [V, num_slices, num_knots]
+            cos_mean = x_t.cos().mean(dim=-3)
+            sin_mean = x_t.sin().mean(dim=-3)
 
-        # ECF components: E[cos(tx)] and E[sin(tx)]
-        # Average over batch dimension (dim=-3 in [V, B, num_slices, num_knots])
-        cos_mean = x_t.cos().mean(dim=-3)  # [V, num_slices, num_knots]
-        sin_mean = x_t.sin().mean(dim=-3)  # [V, num_slices, num_knots]
+            num_samples = proj.size(-2)
+            if self.distributed and dist.is_available() and dist.is_initialized() and dist.get_world_size() > 1:
+                # Test the global batch, every rank computes the same statistic
+                cos_mean = _all_reduce_mean(cos_mean)
+                sin_mean = _all_reduce_mean(sin_mean)
+                num_samples *= dist.get_world_size()
 
-        # Squared error from Gaussian ECF (which has sin component = 0)
-        err = (cos_mean - self.phi_gaussian).square() + sin_mean.square()
+            # Squared error from Gaussian ECF (which has sin component = 0)
+            err = (cos_mean - self.phi_gaussian.float()).square() + sin_mean.square()
 
-        # Weighted integration and scale by batch size
-        statistic = (err @ self.weights) * proj.size(-2)
+            # Weighted integration and scale by (global) sample count
+            statistic = (err @ self.weights.float()) * num_samples
 
         return statistic.mean()
 
@@ -123,6 +156,7 @@ class LeJEPATrainableModule(nn.Module):
         proj_dim: Output dimension of projector (default: 128)
         proj_hidden: Hidden dimension of projector MLP (default: 2048)
         proj_layers: Number of hidden layers in projector (default: 2)
+        pool: Embedding pooling, '' uses the encoder's default_pool_type (see ``pool_features``).
     """
 
     def __init__(
@@ -131,9 +165,11 @@ class LeJEPATrainableModule(nn.Module):
             proj_dim: int = 128,
             proj_hidden: int = 2048,
             proj_layers: int = 2,
+            pool: str = '',
     ):
         super().__init__()
         self.model = model  # Core encoder model
+        self.pool = pool
 
         # Get encoder output dimension
         num_features = getattr(model, 'num_features', None)
@@ -161,54 +197,42 @@ class LeJEPATrainableModule(nn.Module):
 
         self.projector = nn.Sequential(*layers)
 
-    def forward(self, x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    def _encode(self, views: torch.Tensor) -> torch.Tensor:
+        """Encode and pool [B, V, C, H, W] views to [B * V, D] embeddings."""
+        # timme encoders return features directly from forward()
+        embeddings = _forward_features(self.model, views.flatten(0, 1))
+        return pool_features(embeddings, self.model, self.pool)
+
+    def forward(
+            self,
+            x: Union[torch.Tensor, Dict[str, torch.Tensor]],
+    ) -> tuple[torch.Tensor, torch.Tensor]:
         """Forward pass through encoder and projector.
 
         Args:
-            x: Multi-view input images [B, V, C, H, W] where V is number of views
+            x: Multi-view input images, [B, V, C, H, W] or a multi-crop dict with 'global' [B, Vg, C, H, W] and
+                optional 'local' [B, Vl, C, h, w] views. Each resolution is encoded separately.
 
         Returns:
             Tuple of:
-                - embeddings: Encoder outputs [B*V, num_features] (for optional probe)
-                - projections: Projector outputs [V, B, proj_dim] (for loss computation)
+                - embeddings: Pooled encoder outputs [B*V, num_features] (for optional probe), global views first
+                - projections: Projector outputs [V, B, proj_dim] with global views first (for loss computation)
         """
-        if x.dim() != 5:
+        global_views, local_views = split_multicrop_input(x)
+        if global_views.dim() != 5:
             raise ValueError(
-                f"LeJEPA expects multi-view input [B, V, C, H, W] but got shape {x.shape}. "
+                f"LeJEPA expects multi-view input [B, V, C, H, W] but got shape {global_views.shape}. "
                 f"Make sure you're using create_multiview_train_loader() or a multi-view dataset."
             )
+        B = global_views.shape[0]
+        groups = [global_views] if local_views is None else [global_views, local_views]
+        embeddings = torch.cat([self._encode(views) for views in groups])  # [B*Vg (+ B*Vl), D]
 
-        B, V = x.shape[:2]
-
-        # Flatten views into batch dimension
-        x_flat = x.flatten(0, 1)  # [B*V, C, H, W]
-
-        # Encode. timme encoders return features directly from forward().
-        embeddings = _forward_features(self.model, x_flat)  # [B*V, ...features]
-
-        # Pool if needed (ViT returns [B, N, D], CNNs return [B, D] or [B, D, H, W])
-        if embeddings.dim() == 3:
-            # ViT-style: use the classifier's encoder traits to choose pooling.
-            encoder = getattr(self.model, 'encoder', self.model)
-            traits = getattr(encoder, 'traits', None)
-            pool_type = getattr(traits, 'default_pool_type', None)
-            num_prefix = getattr(traits, 'num_prefix_tokens', 0)
-            include_prefix = getattr(traits, 'pool_include_prefix', False)
-            if pool_type == 'avg':
-                if num_prefix and not include_prefix:
-                    embeddings = embeddings[:, num_prefix:]
-                embeddings = embeddings.mean(dim=1)  # [B*V, D]
-            else:
-                embeddings = embeddings[:, 0]  # CLS token [B*V, D]
-        elif embeddings.dim() == 4:
-            # CNN-style: global average pool
-            embeddings = embeddings.mean(dim=(2, 3))  # [B*V, D]
-
-        # Project
-        projections = self.projector(embeddings)  # [B*V, proj_dim]
-
-        # Reshape projections for loss: [V, B, proj_dim]
-        projections = projections.reshape(B, V, -1).transpose(0, 1)
+        # Single projector pass over all views so projector BN statistics cover global + local crops
+        projections = self.projector(embeddings)
+        # Per group [B*V, proj_dim] -> [V, B, proj_dim], then concat views with global first
+        projections = projections.split([B * views.shape[1] for views in groups])
+        projections = torch.cat([p.unflatten(0, (B, -1)).transpose(0, 1) for p in projections])
 
         return embeddings, projections
 
@@ -231,6 +255,9 @@ class LeJEPATask(TrainingTask):
             - Lower lambda = more weight on invariance
         num_slices: Number of random projections for SIGReg (default: 256)
         num_knots: Quadrature points for SIGReg integration (default: 17)
+        pool: Embedding pooling for training and kNN eval, '' uses the encoder's default_pool_type
+        sync_bn: Convert projector BatchNorm to SyncBatchNorm (distributed training)
+        seed: Base seed for SIGReg slice directions, must match across ranks
         device: Device for task components
         dtype: Data type for task components
         verbose: Whether to log task configuration
@@ -244,6 +271,10 @@ class LeJEPATask(TrainingTask):
         >>> x = torch.randn(32, 4, 3, 224, 224)  # [B, V, C, H, W]
         >>> output = task(x)
         >>> loss = output['loss']
+        >>>
+        >>> # Multi-crop: invariance pulls every view to the mean of the global views
+        >>> x = {'global': torch.randn(32, 2, 3, 224, 224), 'local': torch.randn(32, 6, 3, 96, 96)}
+        >>> output = task(x)
     """
 
     def __init__(
@@ -255,6 +286,9 @@ class LeJEPATask(TrainingTask):
             lamb: float = 0.02,
             num_slices: int = 256,
             num_knots: int = 17,
+            pool: str = '',
+            sync_bn: bool = False,
+            seed: int = 0,
             device: Optional[torch.device] = None,
             dtype: Optional[torch.dtype] = None,
             verbose: bool = True,
@@ -266,9 +300,14 @@ class LeJEPATask(TrainingTask):
             proj_dim=proj_dim,
             proj_hidden=proj_hidden,
             proj_layers=proj_layers,
+            pool=pool,
         )
-        self.sigreg = SIGReg(num_knots=num_knots, num_slices=num_slices)
+        if sync_bn:
+            # The encoder is converted at creation, the projector is created here
+            self.trainable_module.projector = convert_sync_batchnorm(self.trainable_module.projector)
+        self.sigreg = SIGReg(num_knots=num_knots, num_slices=num_slices, seed=seed)
         self.lamb = lamb
+        self.pool = pool
 
         # Move to device/dtype (encoder already on device, but projector and sigreg need moving)
         if device is not None or dtype is not None:
@@ -278,7 +317,7 @@ class LeJEPATask(TrainingTask):
         if self.verbose:
             _logger.info(
                 f"LeJEPATask: proj_dim={proj_dim}, proj_hidden={proj_hidden}, "
-                f"proj_layers={proj_layers}, lambda={lamb}, num_slices={num_slices}"
+                f"proj_layers={proj_layers}, lambda={lamb}, num_slices={num_slices}, pool={pool or 'default'}"
             )
 
     def get_eval_task(self, use_ema: bool = True) -> SSLEvalTask:
@@ -288,7 +327,7 @@ class LeJEPATask(TrainingTask):
             use_ema: If True and EMA exists, use EMA weights for evaluation
 
         Returns:
-            SSLEvalTask configured for LeJEPA (avg pooling)
+            SSLEvalTask pooling the same embedding that is trained
         """
         if use_ema and self.has_ema():
             module = self.get_eval_model(ema=True)
@@ -296,7 +335,7 @@ class LeJEPATask(TrainingTask):
             module = getattr(self, 'eval_feature_model', None)
             if module is None:
                 module = self.get_trainable_module(use_ema=False)
-        return SSLEvalTask(module, pool='avg')
+        return SSLEvalTask(module, pool=self.pool)
 
     def compile(
             self,
@@ -324,31 +363,32 @@ class LeJEPATask(TrainingTask):
 
     def forward(
             self,
-            input: torch.Tensor,
+            input: Union[torch.Tensor, Dict[str, torch.Tensor]],
             target: Optional[torch.Tensor] = None,
     ) -> Dict[str, torch.Tensor]:
         """Forward pass with LeJEPA loss computation.
 
         Args:
-            input: Multi-view input images [B, V, C, H, W]
+            input: Multi-view input images [B, V, C, H, W], or a multi-crop dict with 'global' and 'local' views
             target: Ignored (self-supervised task)
 
         Returns:
             Dictionary containing:
                 - 'loss': Combined LeJEPA loss (for optimization)
-                - 'output': Encoder embeddings [B*V, num_features] (for metrics/probing)
+                - 'output': Encoder embeddings [V*B, num_features] (for metrics/probing)
                 - 'sigreg_loss': SIGReg component (for logging)
                 - 'inv_loss': Invariance component (for logging)
         """
         embeddings, projections = self.trainable_module(input)
+        num_global = split_multicrop_input(input)[0].shape[1]
 
-        # SIGReg loss - constrain to isotropic Gaussian
+        # SIGReg loss - constrain every view's projections to an isotropic Gaussian
         sigreg_loss = self.sigreg(projections)
 
-        # Invariance loss - views should have similar projections
-        # proj_mean: [1, B, proj_dim], projections: [V, B, proj_dim]
-        proj_mean = projections.mean(dim=0, keepdim=True)
-        inv_loss = (proj_mean - projections).square().mean()
+        # Invariance loss - all views (global + local) are pulled to the center of the global views
+        # centers: [1, B, proj_dim], projections: [V, B, proj_dim]
+        centers = projections[:num_global].mean(dim=0, keepdim=True)
+        inv_loss = (centers - projections).square().mean()
 
         # Combined loss with single hyperparameter
         total_loss = sigreg_loss * self.lamb + inv_loss * (1.0 - self.lamb)

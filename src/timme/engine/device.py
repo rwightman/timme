@@ -220,3 +220,47 @@ def device_synchronize(device_env: DeviceEnv) -> None:
     """
     if device_env.device.type == 'cuda':
         torch.cuda.synchronize(device_env.device)
+
+
+def input_to_device(
+        input: Any,
+        device: torch.device,
+        dtype: Optional[torch.dtype] = None,
+) -> Any:
+    """Move a batch input to the device.
+
+    Handles tensors and dict batches (NaFlex patch dicts, multi-crop view dicts). Only floating point
+    tensors are cast to ``dtype``, integer / bool fields (coords, masks) keep their dtype.
+    """
+    if isinstance(input, dict):
+        return {k: input_to_device(v, device, dtype) for k, v in input.items()}
+    if not isinstance(input, torch.Tensor):
+        return input
+    if dtype is not None and input.is_floating_point():
+        return input.to(device=device, dtype=dtype)
+    return input.to(device=device)
+
+
+def input_channels_last(input: Any) -> Any:
+    """Convert image batches to channels_last.
+
+    4D ``[B, C, H, W]`` tensors are converted directly. View-stacked ``[B, V, C, H, W]`` tensors are laid out so
+    that flattening the view dim back into the batch yields a channels_last ``[B * V, C, H, W]`` view. Dict batches
+    are converted per field, other tensors (e.g. NaFlex patch sequences) are left unchanged.
+    """
+    if isinstance(input, dict):
+        return {k: input_channels_last(v) for k, v in input.items()}
+    if not isinstance(input, torch.Tensor):
+        return input
+    if input.dim() == 4:
+        return input.contiguous(memory_format=torch.channels_last)
+    if input.dim() == 5:
+        return input.flatten(0, 1).contiguous(memory_format=torch.channels_last).unflatten(0, input.shape[:2])
+    return input
+
+
+def input_batch_size(input: Any) -> int:
+    """Return the batch size of a tensor or dict batch input."""
+    if isinstance(input, dict):
+        input = input['patches'] if 'patches' in input else next(iter(input.values()))
+    return input.shape[0]

@@ -1,0 +1,265 @@
+import os
+import tempfile
+
+import pytest
+import torch
+import torch.distributed as dist
+import torch.multiprocessing as mp
+
+import timme
+from timme.data import MultiCropCollator, MultiCropTransform, patchify_image
+from timme.engine.data import resolve_local_crop_size
+from timme.engine.device import input_batch_size, input_channels_last, input_to_device
+from timme.task import LeJEPATask, NEPATask
+from timme.task.eval_task import pool_features
+from timme.task.lejepa import SIGReg
+from timme.task.nepa import NEPAFeatureModel, forward_embeddings, patchify, prediction_loss
+
+
+def _lejepa(encoder, **kwargs):
+    return LeJEPATask(
+        encoder,
+        proj_dim=8,
+        proj_hidden=16,
+        proj_layers=1,
+        num_slices=4,
+        num_knots=5,
+        verbose=False,
+        **kwargs,
+    )
+
+
+# --- SIGReg
+
+
+def test_sigreg_seeded_directions_match_and_advance():
+    proj = torch.randn(2, 64, 16)
+    a, b = SIGReg(num_slices=8, seed=3), SIGReg(num_slices=8, seed=3)
+    loss_a0, loss_b0 = a(proj), b(proj)
+    assert torch.equal(loss_a0, loss_b0)
+    # Directions advance with the step, so the next call tests different slices
+    assert not torch.equal(a(proj), loss_a0)
+    assert a.step == 2
+
+
+def test_sigreg_float32_under_autocast():
+    sigreg = SIGReg(num_slices=8)
+    proj = torch.randn(2, 64, 16, dtype=torch.bfloat16, requires_grad=True)
+    with torch.autocast(device_type='cpu', dtype=torch.bfloat16):
+        loss = sigreg(proj)
+    assert loss.dtype == torch.float32
+    loss.backward()
+    assert proj.grad is not None
+
+
+def test_sigreg_separates_gaussian_from_non_gaussian():
+    torch.manual_seed(0)
+    sigreg = SIGReg(num_slices=64)
+    gaussian = sigreg(torch.randn(1, 2048, 32))
+    collapsed = sigreg(torch.randn(1, 2048, 1).expand(1, 2048, 32) * 0.1)
+    assert collapsed > 10 * gaussian
+
+
+def _sigreg_dist_worker(rank, world_size, init_file, proj, ref_loss, ref_grad, result_file):
+    dist.init_process_group('gloo', init_method=f'file://{init_file}', rank=rank, world_size=world_size)
+    try:
+        local = proj.chunk(world_size, dim=1)[rank].clone().requires_grad_(True)
+        loss = SIGReg(num_slices=16, seed=7)(local)
+        loss.backward()
+        # DDP averages parameter gradients, mimic it for the input gradient of each shard
+        grad = local.grad / world_size
+        grads = [torch.zeros_like(grad) for _ in range(world_size)]
+        dist.all_gather(grads, grad)
+        ok = torch.allclose(loss, ref_loss, rtol=1e-4, atol=1e-6)
+        ok = ok and torch.allclose(torch.cat(grads, dim=1), ref_grad, rtol=1e-3, atol=1e-7)
+        if rank == 0:
+            torch.save({'ok': bool(ok), 'loss': loss.item(), 'ref': ref_loss.item()}, result_file)
+    finally:
+        dist.destroy_process_group()
+
+
+def test_sigreg_distributed_matches_global_batch():
+    torch.manual_seed(0)
+    proj = torch.randn(2, 64, 12)
+    full = proj.clone().requires_grad_(True)
+    ref_loss = SIGReg(num_slices=16, seed=7, distributed=False)(full)
+    ref_loss.backward()
+
+    with tempfile.TemporaryDirectory() as tmp:
+        init_file = os.path.join(tmp, 'init')
+        result_file = os.path.join(tmp, 'result.pt')
+        mp.spawn(
+            _sigreg_dist_worker,
+            args=(2, init_file, proj, ref_loss.detach(), full.grad, result_file),
+            nprocs=2,
+            join=True,
+        )
+        result = torch.load(result_file)
+    assert result['ok'], result
+
+
+# --- LeJEPA
+
+
+def test_lejepa_multicrop_centers_on_global_views():
+    encoder = timme.create_encoder('vit_tiny_patch16_224', img_size=32, dynamic_img_size=True)
+    task = _lejepa(encoder)
+    x = {'global': torch.randn(3, 2, 3, 32, 32), 'local': torch.randn(3, 4, 3, 16, 16)}
+    embeddings, projections = task.trainable_module(x)
+    assert embeddings.shape == (3 * 6, encoder.output_dim)
+    assert projections.shape == (6, 3, 8)
+
+    out = task(x)
+    # Same module in train mode, projector BN uses batch stats so a recompute is deterministic
+    _, projections = task.trainable_module(x)
+    expected = (projections[:2].mean(dim=0, keepdim=True) - projections).square().mean()
+    assert torch.allclose(out['inv_loss'], expected, atol=1e-6)
+
+
+def test_lejepa_view_order_matches_stacked_input():
+    encoder = timme.create_encoder('resnet18')
+    task = _lejepa(encoder).eval()
+    x = torch.randn(2, 3, 3, 32, 32)
+    embeddings, projections = task.trainable_module(x)
+    # projections[v, b] comes from image b, view v
+    single = task.trainable_module.projector(
+        pool_features(encoder(x[1, 2:3]), encoder, '')
+    )
+    assert torch.allclose(projections[2, 1], single[0], atol=1e-5)
+
+
+def test_lejepa_eval_pools_the_trained_embedding():
+    encoder = timme.create_encoder('vit_tiny_patch16_224', img_size=32)
+    assert encoder.traits.default_pool_type == 'token'
+    task = _lejepa(encoder).eval()
+    x = torch.randn(2, 1, 3, 32, 32)
+    embeddings, _ = task.trainable_module(x)
+    eval_task = task.get_eval_task(use_ema=False)
+    features = eval_task(x[:, 0], torch.tensor([0, 1]))['features']
+    assert torch.allclose(features, torch.nn.functional.normalize(embeddings, dim=1), atol=1e-5)
+
+
+def test_lejepa_sync_bn_converts_projector_only():
+    encoder = timme.create_encoder('resnet18')
+    task = _lejepa(encoder, sync_bn=True)
+    assert any(isinstance(m, torch.nn.SyncBatchNorm) for m in task.trainable_module.projector.modules())
+    assert not any(isinstance(m, torch.nn.SyncBatchNorm) for m in encoder.modules())
+
+
+# --- multi-crop data / device helpers
+
+
+def test_multicrop_transform_and_collator():
+    def g_t(img):
+        return torch.zeros(3, 32, 32)
+
+    def l_t(img):
+        return torch.zeros(3, 16, 16)
+
+    transform = MultiCropTransform([g_t] * 2, [l_t] * 5)
+    batch = [(transform(None), i) for i in range(4)]
+    images, targets = MultiCropCollator()(batch)
+    assert images['global'].shape == (4, 2, 3, 32, 32)
+    assert images['local'].shape == (4, 5, 3, 16, 16)
+    assert targets.tolist() == [0, 1, 2, 3]
+
+    images, _ = MultiCropCollator()([(MultiCropTransform([g_t])(None), 0)])
+    assert set(images) == {'global'}
+
+
+def test_resolve_local_crop_size():
+    assert resolve_local_crop_size(224, patch_size=16) == 96
+    assert resolve_local_crop_size(224, patch_size=14) == 98
+    assert resolve_local_crop_size(224, local_crop_size=112, patch_size=16) == 112
+    assert resolve_local_crop_size(224) == 96
+
+
+def test_input_helpers_handle_dict_and_view_batches():
+    batch = {'global': torch.randn(2, 3, 3, 8, 8, dtype=torch.float64), 'mask': torch.ones(2, 4, dtype=torch.bool)}
+    moved = input_to_device(batch, torch.device('cpu'), torch.float32)
+    assert moved['global'].dtype == torch.float32
+    assert moved['mask'].dtype == torch.bool
+    assert input_batch_size(moved) == 2
+
+    cl = input_channels_last(moved)
+    assert torch.equal(cl['global'], moved['global'])
+    assert cl['global'].flatten(0, 1).is_contiguous(memory_format=torch.channels_last)
+
+
+# --- NEPA
+
+
+def test_nepa_targets_exclude_position_embedding():
+    encoder = timme.create_encoder('vit_tiny_patch16_224', img_size=32)
+    x = torch.randn(2, 3, 32, 32)
+    target, output = forward_embeddings(encoder, x)
+    assert torch.equal(target, encoder.patch_embed(x))
+    assert output.shape[1] == encoder.num_prefix_tokens + target.shape[1]
+
+
+def test_nepa_grad_checkpointing_on_causal_path(monkeypatch):
+    import timme.task.nepa as nepa
+
+    encoder = timme.create_encoder('vit_tiny_patch16_224', img_size=32)
+    task = NEPATask(encoder, shift=True, verbose=False)
+    x = torch.randn(2, 3, 32, 32)
+    ref = task(x)['loss']
+
+    calls = []
+    orig_checkpoint = nepa.checkpoint
+
+    def _checkpoint(*args, **kwargs):
+        calls.append(kwargs)
+        return orig_checkpoint(*args, **kwargs)
+
+    monkeypatch.setattr(nepa, 'checkpoint', _checkpoint)
+    encoder.set_grad_checkpointing(True)
+    loss = task(x)['loss']
+    assert len(calls) == len(encoder.blocks)
+    assert all(c.get('is_causal') for c in calls)
+    assert torch.allclose(loss, ref, atol=1e-6)
+
+
+def test_nepa_eval_uses_training_attention():
+    encoder = timme.create_encoder('vit_tiny_patch16_224', img_size=32).eval()
+    x = torch.randn(2, 3, 32, 32)
+    causal = NEPATask(encoder, shift=True, verbose=False)
+    eval_model = causal.get_eval_task(use_ema=False).trainable_module
+    assert isinstance(eval_model, NEPAFeatureModel) and eval_model.causal
+    with torch.no_grad():
+        expected = forward_embeddings(encoder, x, is_causal=True)[1]
+        assert torch.allclose(eval_model(x), expected, atol=1e-5)
+
+    bidir = NEPATask(encoder, shift=True, eval_causal=False, eval_pool='last', verbose=False)
+    eval_task = bidir.get_eval_task(use_ema=False)
+    assert not eval_task.trainable_module.causal and eval_task.pool == 'last'
+    with torch.no_grad():
+        assert torch.allclose(eval_task.trainable_module(x), encoder(x), atol=1e-5)
+
+
+def test_nepa_rejects_patch_dropout():
+    encoder = timme.create_encoder('vit_tiny_patch16_224', img_size=32, patch_drop_rate=0.25)
+    with pytest.raises(ValueError, match='patch dropout'):
+        NEPATask(encoder, verbose=False)
+
+
+def test_nepa_patchify_matches_timm():
+    images = torch.randn(3, 3, 32, 48)
+    expected = torch.stack([patchify_image(img, (16, 16), include_info=False) for img in images])
+    assert torch.equal(patchify(images, 16), expected)
+
+
+def test_nepa_prediction_loss_float32_and_perfect_prediction():
+    target = torch.randn(2, 5, 8)
+    h_out = torch.cat([torch.randn(2, 1, 8), target], dim=1).bfloat16()
+    loss = prediction_loss(target, h_out, shift=False, num_prefix_tokens=1)
+    assert loss.dtype == torch.float32
+    assert torch.allclose(loss, torch.tensor(-1.0), atol=1e-2)
+
+
+def test_nepa_pixel_decoder_runs():
+    encoder = timme.create_encoder('vit_tiny_patch16_224', img_size=32)
+    task = NEPATask(encoder, pixel_decoder_cfg=dict(hidden_dim=32, depth=1), verbose=False)
+    out = task(torch.randn(2, 3, 32, 32))
+    assert out['pixel_loss'].dtype == torch.float32
+    out['loss'].backward()
