@@ -51,6 +51,7 @@ from argparse import ArgumentParser as ConfigArgumentParser
 from datetime import datetime
 from typing import Optional
 
+import torch
 import torch.nn as nn
 import yaml
 
@@ -353,9 +354,9 @@ def train_cls(cfg: TrainConfig) -> Optional[float]:
     if cfg.model.torchcompile:
         if cfg.model.grad_checkpointing and device_env.distributed:
             try:
-                import torch._dynamo
+                from torch import _dynamo
 
-                torch._dynamo.config.optimize_ddp = False
+                _dynamo.config.optimize_ddp = False
                 if is_primary(device_env):
                     _logger.info('Disabled DDP Dynamo optimizer for gradient checkpointing.')
             except (ImportError, AttributeError):
