@@ -10,7 +10,7 @@ import torch
 import timm
 import timme
 from timm.models.naflexvit import batch_patchify
-from timme.layers import keep_indices_valid
+from timme.layers import keep_indices_valid, sample_keep_indices, select_patch_tokens
 from timme.models import _factory
 
 
@@ -134,6 +134,28 @@ def test_naflexvit_mim_encoder_matches_timm():
         x = torch.randn(2, 3, 64, 64)
         std_mask = torch.rand(2, 16) < 0.5
         torch.testing.assert_close(enc(x, patch_mask=std_mask), tm.forward_features(x, patch_mask=std_mask))
+
+
+def test_naflexvit_selected_teacher_targets() -> None:
+    """A task can align a full teacher and sparse student without collecting intermediate features."""
+    teacher = timme.create_encoder(_NAFLEX, **_NAFLEX_KWARGS).eval()
+    student = timme.create_encoder(_NAFLEX, patch_drop_rate=0.5, **_NAFLEX_KWARGS).train()
+    batch = _naflex_batch()
+    valid = batch['patch_valid']
+    keep = sample_keep_indices(*valid.shape, prob=0.75, patch_valid=valid)
+    with torch.no_grad():
+        full = teacher(batch)['patches'][:, teacher.num_prefix_tokens:]
+        targets = select_patch_tokens(full, keep)
+    out = student(batch, keep_indices=keep)
+    pred = out['patches'][:, student.num_prefix_tokens:]
+    selected = keep_indices_valid(keep, valid)
+    torch.testing.assert_close(out['patch_valid'], selected)
+    assert selected.sum(1).tolist() == [5, 4, 2]
+    torch.testing.assert_close(targets[selected], full[torch.arange(len(keep))[:, None], keep][selected])
+    error = (pred.float() - targets.float()).square().mean(-1)
+    error[selected].mean().backward()
+    grad = student.embeds.proj.weight.grad
+    assert grad is not None and grad.isfinite().all() and grad.count_nonzero()
 
 
 def test_naflexvit_mim_encoder_patch_dropout_matches_timm():

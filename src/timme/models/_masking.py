@@ -24,7 +24,10 @@ def filter_mask_token(
     token = embeddings.mask_token
     source = state_dict.get(key)
     if source is None:
-        for name in ('mask_token', 'vision_encoder.mask_token', 'visual.trunk.mask_token', 'visual.mask_token'):
+        for name in (
+                'mask_token', 'vision_encoder.mask_token', 'beit3.vision_embed.mask_token',
+                'visual.trunk.mask_token', 'visual.mask_token',
+        ):
             if name in state_dict:
                 source = state_dict[name]
                 break

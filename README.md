@@ -221,10 +221,34 @@ mask = generator(batch_size=x.shape[0], grid_size=(14, 14))
 features = encoder(x, patch_mask=mask)
 ```
 
-With patch dropout, use `forward_intermediates(..., output_fmt='NLC', output_dict=True)`
-to get the sampled `keep_indices` alongside the features. Explicit indices override dropout.
-NaFlex batches can use `-1` for empty slots when `patch_valid` is provided. The returned
-`patch_valid` and `patch_coord` follow the selected patches.
+When a loss needs the indices, sample once in the task. Passing `keep_indices` overrides
+random patch dropout. For example, a NaFlex student and a full-grid teacher with matching
+patch grids and feature widths can share targets as follows. The teacher runs in eval mode. Both encoders receive the
+same pre-patchified batch. Prefix tokens are excluded from patch indices.
+
+```python
+from timme.layers import keep_indices_valid, sample_keep_indices, select_patch_tokens
+
+valid = batch['patch_valid']
+keep = sample_keep_indices(*valid.shape, prob=0.75, patch_valid=valid)
+with torch.no_grad():
+    full = teacher(batch)['patches'][:, teacher.num_prefix_tokens:]
+    targets = select_patch_tokens(full, keep)
+pred = student(batch, keep_indices=keep)['patches'][:, student.num_prefix_tokens:]
+selected = keep_indices_valid(keep, valid)
+error = (pred.float() - targets.float()).square().mean(-1)
+loss = error[selected].mean()
+```
+
+Here `prob` is the fraction dropped. Passing `patch_valid` samples a fraction of each
+image's valid patches. Ordinary dropout samples over the padded sequence. For a dense
+decoder, `scatter_patch_tokens` restores raster order and fills missing positions with
+a learned token or zeros.
+
+If the model samples dropout internally, use
+`forward_intermediates(..., indices=1, output_fmt='NLC', output_dict=True)`
+to recover the final features and `keep_indices`. With `patch_valid`, NaFlex also accepts
+`-1` for empty slots and returns aligned validity and coordinates.
 
 When timm includes the MIM hooks (`feat/mim-mask-hooks`), timme reuses them and
 enables the corresponding parity tests. Stock main and 1.0.32 use local masking helpers.

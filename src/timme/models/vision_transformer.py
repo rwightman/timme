@@ -45,13 +45,14 @@ from timm.models.vision_transformer import (
 
 from ..arch import ArchTraits, ConfigMixin, ImageClassifier, WeightLayout, fx_traceable_kwargs
 from ..heads import TokenLinearHead, TokenAttentionHead
-from ..layers import PatchDropoutWithIndices, apply_patch_mask, assert_full_patch_grid
+from ..layers import PatchDropoutWithIndices, apply_patch_mask
+from ..layers.patch_dropout import _check_patch_selection
 from ._attention import AttentionEncoder, resolve_attention
 from ._masking import filter_mask_token
 
 # FX leaf called by name from this module, torch.fx.wrap on the definition only covers its own module
 torch.fx.wrap('apply_patch_mask')
-torch.fx.wrap('assert_full_patch_grid')
+torch.fx.wrap('_check_patch_selection')
 
 
 # ======================================================================
@@ -420,14 +421,16 @@ class VisionTransformer(AttentionEncoder):
             is_causal: Use causal attention.
             patch_mask: Optional bool mask (B, N) or (B, H, W), True replaces the patch embedding w/ mask_token
                 before the position embedding (BEiT, SimMIM, iBOT, DINOv2 style). Raises with active patch
-                dropout, see forward_intermediates(..., output_dict=True).
+                dropout, see forward_intermediates(..., output_fmt='NLC', output_dict=True).
             keep_indices: Optional patch indices (B, K) to keep, excluding prefix tokens, others are dropped after
                 the position embedding (MAE style). Overrides patch dropout.
         """
         x = self.patch_embed(x)
         x = apply_patch_mask(x, patch_mask, self.mask_token)
         x = self._pos_embed(x)
-        x, _ = self.patch_drop(x, keep_indices=keep_indices, patch_mask=patch_mask)
+        if self.patch_drop.training and self.patch_drop.prob > 0:
+            keep_indices = _check_patch_selection(keep_indices, patch_mask, drop_active=True)
+        x, _ = self.patch_drop(x, keep_indices=keep_indices)
         x = self.norm_pre(x)
 
         if attn_mask is not None or is_causal:
@@ -506,7 +509,7 @@ class VisionTransformer(AttentionEncoder):
             attn_mask: Optional attention mask, sized for the kept sequence if keep_indices is used.
             is_causal: Use causal attention.
             patch_mask: Optional bool mask (B, N) or (B, H, W), True replaces the patch embedding w/ mask_token.
-                Raises with active patch dropout unless output_dict is set (keep_indices are returned).
+                With random patch dropout, use output_fmt='NLC' and output_dict=True to recover indices.
             keep_indices: Optional patch indices (B, K) to keep, excluding prefix tokens. Overrides patch dropout.
         """
         assert output_fmt in ('NCHW', 'NLC'), 'Output format must be one of NCHW or NLC.'
@@ -518,11 +521,10 @@ class VisionTransformer(AttentionEncoder):
         x = self.patch_embed(x)
         x = apply_patch_mask(x, patch_mask, self.mask_token)
         x = self._pos_embed(x)
-        # patch_mask w/ active patch dropout is only allowed when the dropout keep_indices are returned
-        x, keep_indices = self.patch_drop(
-            x, keep_indices=keep_indices, patch_mask=patch_mask, allow_masked_dropout=output_dict)
-        if reshape:
-            x = assert_full_patch_grid(x, keep_indices)
+        keep_indices = _check_patch_selection(
+            keep_indices, patch_mask, self.patch_drop.training and self.patch_drop.prob > 0, output_dict, reshape,
+        )
+        x, keep_indices = self.patch_drop(x, keep_indices=keep_indices)
         x = self.norm_pre(x)
 
         if torch.jit.is_scripting() or not stop_early:
