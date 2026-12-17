@@ -17,6 +17,18 @@ from timm.models._features import FeatureInfo
 from .traits import ArchTraits
 
 
+def fx_traceable_kwargs(kwargs: Dict[str, Any]) -> Dict[str, Any]:
+    """Extra forward kwargs, empty while FX tracing.
+
+    FX turns a forward's **kwargs into one traced value that can't be expanded. Encoders with explicit forward
+    args pass their extra kwargs (forward_intermediates options with out_indices) through this, so they are
+    used eagerly and the traced graph uses the defaults.
+    """
+    if isinstance(kwargs, torch.fx.Proxy):
+        return {}
+    return kwargs
+
+
 # ---------------------------------------------------------------------------
 # Encoder base
 # ---------------------------------------------------------------------------

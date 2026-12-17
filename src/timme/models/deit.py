@@ -30,6 +30,7 @@ from ..arch import (
     WeightLayout,
 )
 from ..heads import TokenLinearHead, TokenSelectHead
+from ._masking import filter_mask_token
 from .vision_transformer import VIT_WEIGHT_LAYOUT, VisionTransformer, VisionTransformerCfg
 
 
@@ -65,6 +66,8 @@ class VisionTransformerDistilled(VisionTransformer):
         assert self.cfg.reg_tokens == 0, 'distilled ViT does not support reg_tokens'
 
         self.num_prefix_tokens = 2
+        # the patch dropout module was created w/ the parent's class token only, keep the dist token too
+        self.patch_drop.num_prefix_tokens = self.num_prefix_tokens
         self.dist_token = nn.Parameter(torch.empty(1, 1, self.embed_dim, **dd))
 
         # Resize pos_embed to include dist slot
@@ -94,12 +97,12 @@ class VisionTransformerDistilled(VisionTransformer):
 
     @torch.jit.ignore
     def no_weight_decay(self) -> set:
-        return {'pos_embed', 'cls_token', 'dist_token'}
+        return {'pos_embed', 'cls_token', 'dist_token', 'mask_token'}
 
     @torch.jit.ignore
     def group_matcher(self, coarse: bool = False) -> Dict[str, Any]:
         return dict(
-            stem=r'^cls_token|dist_token|pos_embed|patch_embed',
+            stem=r'^cls_token|mask_token|dist_token|pos_embed|patch_embed',
             blocks=[(r'^blocks\.(\d+)', None), (r'^norm', (99999,))],
         )
 
@@ -205,6 +208,7 @@ DEIT_DISTILLED_WEIGHT_LAYOUT = WeightLayout(
         'patch_embed',
         'cls_token',
         'dist_token',
+        'mask_token',
         'pos_embed',
         'pos_drop',
         'patch_drop',
@@ -335,7 +339,7 @@ from timm.models.vision_transformer import checkpoint_filter_fn as _timm1_vit_fi
 
 def _deit_filter_fn(state_dict, model):
     target = getattr(model, 'encoder', model)
-    return _timm1_vit_filter_fn(state_dict, target, adapt_layer_scale=True)
+    return filter_mask_token(_timm1_vit_filter_fn, state_dict, target, adapt_layer_scale=True)
 
 
 # Split DEIT_CFGS into distilled vs non-distilled by name. Both register to

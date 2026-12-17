@@ -10,7 +10,7 @@ Layout:
   arch/   — ImageEncoder, ImageHead, ImageClassifier, WeightLayout, ConfigMixin
   models/ — per-family encoders + factory + registry
   heads/  — 9 canonical classification heads
-  layers/ — shared layer primitives (currently empty; layers are reused from timm)
+  layers/ — patch masking and selection helpers
 """
 
 # Architecture vocabulary

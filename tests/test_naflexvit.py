@@ -146,8 +146,9 @@ def test_naflexvit_classifier_padded_matches_timm(name):
 @pytest.mark.parametrize('backend', ['flex', 'varlen'])
 @pytest.mark.parametrize('device', ['cpu', 'cuda'])
 @pytest.mark.parametrize('rope_type', ['axial', 'mixed'])
-def test_naflexvit_padded_attention(backend: str, device: str, rope_type: str) -> None:
-    """Padded inputs, prefix tokens, checkpointing and intermediate taps share one layout."""
+@pytest.mark.parametrize('selected', [False, True])
+def test_naflexvit_padded_attention(backend: str, device: str, rope_type: str, selected: bool) -> None:
+    """Ragged MIM inputs, prefix tokens, checkpointing and intermediate taps share one layout."""
     from timm.layers.attention_flex import has_flex, has_varlen
 
     if device == 'cuda' and not torch.cuda.is_available():
@@ -155,11 +156,14 @@ def test_naflexvit_padded_attention(backend: str, device: str, rope_type: str) -
     if not (has_varlen if backend == 'varlen' else has_flex):
         pytest.skip(f'{backend} unavailable')
     model = timme.create_model(
-        'naflexvit_base_patch16_map', num_classes=7, rope_type=rope_type,
+        'naflexvit_base_patch16_map', num_classes=7, mask_token=selected, rope_type=rope_type,
         attn_backend='sdpa', **_SMALL,
     ).to(device)
     model.set_grad_checkpointing()
     batch, _ = _naflex_batch(num_pad=3)
+    if selected:
+        batch['patch_mask'] = torch.ones_like(batch['patch_valid'])
+        batch['keep_indices'] = torch.tensor([[8, 0, 4, 11], [1, 5, -1, 10]])
     batch = {k: v.to(device) for k, v in batch.items()}
     half = device == 'cuda' and backend == 'varlen'
     with torch.autocast(device, dtype=torch.bfloat16, enabled=half):
@@ -170,7 +174,10 @@ def test_naflexvit_padded_attention(backend: str, device: str, rope_type: str) -
         out = model.forward_intermediates(batch, output_fmt='NLC', output_dict=True, norm=True)
         logits = model(batch)
     valid = out['patch_valid']
-    torch.testing.assert_close(valid, batch['patch_valid'])
+    if selected:
+        assert valid.tolist() == [[True] * 4, [True, True, False, False]]
+    else:
+        torch.testing.assert_close(valid, batch['patch_valid'])
     atol = 0.05 if half else 1e-4
     for actual, expected in zip(out['image_intermediates'], ref['image_intermediates']):
         torch.testing.assert_close(actual[valid], expected[valid], atol=atol, rtol=0)
@@ -178,7 +185,7 @@ def test_naflexvit_padded_attention(backend: str, device: str, rope_type: str) -
     if half:
         assert not out['image_features'][:, model.encoder.num_prefix_tokens:][~valid].count_nonzero()
     logits.sum().backward()
-    grad = model.encoder.embeds.proj.weight.grad
+    grad = model.encoder.embeds.mask_token.grad if selected else model.encoder.embeds.proj.weight.grad
     assert grad is not None and grad.isfinite().all() and grad.count_nonzero()
 
 
