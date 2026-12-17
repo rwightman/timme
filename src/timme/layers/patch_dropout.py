@@ -52,6 +52,37 @@ def keep_indices_valid(
     return valid
 
 
+def select_patch_tokens(
+        x: torch.Tensor,
+        keep_indices: torch.Tensor,
+        num_prefix_tokens: int = 0,
+) -> torch.Tensor:
+    """Gather patches in the requested order while retaining all prefix tokens."""
+    index = keep_indices.unsqueeze(-1).expand(-1, -1, x.shape[-1])
+    kept = x[:, num_prefix_tokens:].gather(1, index)
+    return torch.cat((x[:, :num_prefix_tokens], kept), dim=1) if num_prefix_tokens else kept
+
+
+def scatter_patch_tokens(
+        x: torch.Tensor,
+        keep_indices: torch.Tensor,
+        num_patches: int,
+        fill: Optional[torch.Tensor] = None,
+        patch_valid: Optional[torch.Tensor] = None,
+) -> torch.Tensor:
+    """Restore kept patch tokens in raster order, discarding invalid slots after scatter."""
+    batch, _, dim = x.shape
+    valid = keep_indices_valid(keep_indices, patch_valid)
+    index = keep_indices.masked_fill(~valid, num_patches).unsqueeze(-1).expand_as(x)
+    shape = (batch, num_patches + 1, dim)
+    if fill is None:
+        out = x.new_zeros(shape)
+    else:
+        values = fill.to(x.dtype).expand(batch, num_patches, dim)
+        out = torch.cat((values, x.new_zeros(batch, 1, dim)), dim=1)
+    return out.scatter(1, index, x)[:, :num_patches]
+
+
 @register_notrace_function
 @torch.fx.wrap
 def assert_full_patch_grid(x: torch.Tensor, keep_indices: Optional[torch.Tensor]) -> torch.Tensor:
@@ -103,10 +134,7 @@ def _select_patches(
             x.shape[0], x.shape[1] - num_prefix_tokens, prob, ordered, device=x.device, valid=patch_valid,
         )
     index = keep_indices.clamp_min(0) if patch_valid is not None else keep_indices
-    kept = x[:, num_prefix_tokens:].gather(1, index.unsqueeze(-1).expand(-1, -1, x.shape[-1]))
-    if num_prefix_tokens:
-        kept = torch.cat((x[:, :num_prefix_tokens], kept), dim=1)
-    return kept, keep_indices
+    return select_patch_tokens(x, index, num_prefix_tokens), keep_indices
 
 
 class PatchDropoutWithIndices(_PatchDropoutWithIndices):

@@ -298,7 +298,7 @@ class DistillationConfig:
 class SSLConfig:
     """Self-supervised learning configuration."""
 
-    ssl_method: Optional[str] = None  # 'nepa', 'lejepa'
+    ssl_method: Optional[str] = None  # 'nepa', 'lejepa', 'mae', 'simmim', 'ibot'
     # Multi-view / multi-crop views (LeJEPA, DINO, etc.)
     num_views: int = 2  # Number of global (full resolution) views
     num_local_views: int = 0  # Number of local (low resolution) crops, 0 disables multi-crop
@@ -330,6 +330,23 @@ class SSLConfig:
     lejepa_num_slices: int = 256
     lejepa_num_knots: int = 17
     lejepa_pool: str = ''  # Embedding pooling for train and eval, '' uses the encoder default_pool_type
+    # Masked pixel reconstruction
+    mae_mask_ratio: float = 0.75
+    mae_decoder_dim: int = 256
+    mae_decoder_depth: int = 4
+    mae_decoder_heads: int = 8
+    mae_norm_pix_loss: bool = True
+    simmim_mask_ratio: float = 0.6
+    # iBOT image and patch distillation
+    ibot_mask_ratio: Tuple[float, float] = (0.1, 0.5)
+    ibot_mask_probability: float = 0.5
+    ibot_out_dim: int = 2048
+    ibot_hidden_dim: int = 2048
+    ibot_teacher_temp: float = 0.04
+    ibot_student_temp: float = 0.1
+    ibot_teacher_momentum: float = 0.996
+    ibot_center_momentum: float = 0.9
+    ibot_patch_weight: float = 1.0
     # SSL evaluation (feature-based: knn, retrieval, prototype, etc.)
     ssl_eval_metric: str = 'loss'  # 'loss', 'knn', 'retrieval', 'prototype'
     ssl_eval_interval: int = 5  # Run feature-based eval every N epochs

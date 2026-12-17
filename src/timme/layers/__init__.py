@@ -11,6 +11,8 @@ if hasattr(_layers, 'apply_patch_mask'):
         assert_full_patch_grid,
         keep_indices_valid,
         sample_keep_indices,
+        scatter_patch_tokens,
+        select_patch_tokens,
     )
 else:
     from .patch_dropout import (
@@ -19,6 +21,8 @@ else:
         assert_full_patch_grid,
         keep_indices_valid,
         sample_keep_indices,
+        scatter_patch_tokens,
+        select_patch_tokens,
     )
 
 __all__ = [
@@ -27,5 +31,7 @@ __all__ = [
     'assert_full_patch_grid',
     'keep_indices_valid',
     'sample_keep_indices',
+    'scatter_patch_tokens',
+    'select_patch_tokens',
     'select_rope_tokens',
 ]

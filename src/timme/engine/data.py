@@ -531,6 +531,7 @@ def create_multiview_train_loader(
         num_views: int = 2,
         num_local_views: int = 0,
         patch_size: Optional[int] = None,
+        mask_generator: Optional[Callable] = None,
 ) -> DataLoader:
     """Create training data loader for multi-view / multi-crop SSL methods.
 
@@ -546,7 +547,8 @@ def create_multiview_train_loader(
         device_env: Device environment.
         num_views: Number of global views per image.
         num_local_views: Number of local crops per image.
-        patch_size: Encoder patch size, used to round the default local crop size.
+        patch_size: Encoder patch size, used for mask grids and rounding the default local crop size.
+        mask_generator: Optional generator for boolean global_mask entries on global crops.
 
     Returns:
         DataLoader that yields ``(images, targets)`` where images is a dict with ``'global'``
@@ -620,7 +622,7 @@ def create_multiview_train_loader(
         shuffle=(sampler is None),
         sampler=sampler,
         num_workers=cfg.loader.workers,
-        collate_fn=MultiCropCollator(),
+        collate_fn=MultiCropCollator(mask_generator=mask_generator, patch_size=patch_size),
         pin_memory=cfg.loader.pin_mem,
         drop_last=True,
         persistent_workers=cfg.loader.workers > 0,

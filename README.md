@@ -165,7 +165,7 @@ ssl:
 ```
 
 RoPE encoders (EVA02, DINOv3, NaFlexViT) support train-time coordinate augmentation
-(as in DINOv3), set through the model config and applied by both SSL tasks. It is
+(as in DINOv3), set through the model config and applied by the encoder. It is
 inactive in eval mode, so kNN eval and exported weights are unaffected:
 
 ```yaml
@@ -174,8 +174,39 @@ model:
   model_kwargs: {rope_rescale_coords: 2.0}  # DINOv3 setting, also rope_shift_coords / rope_jitter_coords
 ```
 
-ViT, DeiT, EVA and NaFlexViT encoders take masked image modelling inputs (no task uses
-them yet). `mask_token=True` adds a mask token, `patch_mask` (B, N) replaces patches before
+### Masked image modelling
+
+Run the masked tasks with the same training app and data layout as NEPA and LeJEPA.
+
+```bash
+timme-train-ssl --data.path /data/imagenet --model.model vit_tiny_patch16_224 --ssl.ssl_method mae
+timme-train-ssl --data.path /data/imagenet --model.model vit_tiny_patch16_224 --ssl.ssl_method simmim
+timme-train-ssl --data.path /data/imagenet --model.model vit_tiny_patch16_224 --ssl.ssl_method ibot
+```
+
+- **MAE** keeps 25% of the patches by default. A transformer decoder restores the grid
+  and predicts normalized pixels with MSE on hidden patches. Configure `ssl.mae_mask_ratio`,
+  `ssl.mae_decoder_dim`, `ssl.mae_decoder_depth`, `ssl.mae_decoder_heads` and `ssl.mae_norm_pix_loss`.
+- **SimMIM** replaces random patch embeddings with a learned token. A linear layer
+  predicts pixels with L1 loss on masked patches. The default `ssl.simmim_mask_ratio` is 0.6.
+- **iBOT** matches image predictions across views and patch predictions at masked
+  positions in the same view. The student receives two or more global crops and optional
+  local crops. The EMA teacher receives unmasked global crops. Use `ssl.ibot_mask_ratio`
+  for the block mask range and `ssl.ibot_mask_probability` for the fraction of global
+  crops masked. `ssl.ibot_teacher_momentum` controls the built-in teacher. Checkpoints
+  include its weights and the image and patch centers. Standalone training loops should
+  call `task.update_ema()` after each optimizer step.
+
+These tasks accept fixed-grid image batches with square patches, including NaFlexViT
+on ordinary images. Leave `naflex_loader` disabled. The app enables `mask_token` for
+SimMIM and iBOT. Both require zero patch dropout. For iBOT local crops, use the
+multi-crop configuration above with `ssl_method: ibot`. Set `ssl.ssl_eval_metric` to
+`knn` for evaluation on unmasked encoder features.
+
+#### Encoder hooks
+
+ViT, DeiT, EVA and NaFlexViT support both masking modes. `mask_token=True` adds a
+mask token, `patch_mask` (B, N) replaces patches before
 the position embedding (BEiT / iBOT / DINOv2), and `keep_indices` (B, K) drops patches MAE
 style. `PatchMaskGenerator` makes per-sample block or random masks, also on NaFlex batches
 (`patch_coord` / `patch_valid`), and `MultiCropCollator(mask_generator=..., patch_size=16)`
@@ -198,7 +229,7 @@ NaFlex batches can use `-1` for empty slots when `patch_valid` is provided. The 
 When timm includes the MIM hooks (`feat/mim-mask-hooks`), timme reuses them and
 enables the corresponding parity tests. Stock main and 1.0.32 use local masking helpers.
 
-Evaluate checkpoints:
+### Evaluate checkpoints
 
 ```bash
 timme-eval-cls \
@@ -279,7 +310,7 @@ Native apps currently include:
 
 - `timme.apps.train_cls` / `timme-train-cls`: classification, distillation, DDP, AMP, EMA, mixup/cutmix, update-step scheduling.
 - `timme.apps.eval_cls` / `timme-eval-cls`: classifier validation.
-- `timme.apps.train_ssl` / `timme-train-ssl`: encoder-native NEPA and LeJEPA training.
+- `timme.apps.train_ssl` / `timme-train-ssl`: encoder-native NEPA, LeJEPA, MAE, SimMIM and iBOT training.
 - `timme.apps.eval_knn` / `timme-eval-knn`: encoder-native k-NN representation eval.
 - `timme.apps.sweep` / `timme-sweep`: lightweight config sweep runner.
 
