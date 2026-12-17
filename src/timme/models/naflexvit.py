@@ -55,14 +55,14 @@ from ..arch import (
     fx_traceable_kwargs,
 )
 from ..heads import TokenAttentionHead, TokenLinearHead
-from ..layers import PatchDropoutWithIndices, apply_patch_mask, assert_full_patch_grid, select_rope_tokens
-from ..layers import keep_indices_valid
+from ..layers import PatchDropoutWithIndices, apply_patch_mask, keep_indices_valid
+from ..layers.patch_dropout import _check_patch_selection, _select_rope_tokens
 from ._attention import HAS_ATTENTION_FLEX, AttentionEncoder, resolve_backend
 from ._masking import filter_mask_token
 
 # FX leaves called by name from this module, torch.fx.wrap on the definition only covers its own module
-torch.fx.wrap('select_rope_tokens')
-torch.fx.wrap('assert_full_patch_grid')
+torch.fx.wrap('_select_rope_tokens')
+torch.fx.wrap('_check_patch_selection')
 
 
 # ======================================================================
@@ -217,7 +217,7 @@ def _resolve_dense_attn_mask(
 
 @register_notrace_function
 @torch.fx.wrap
-def select_naflex_patch_info(
+def _select_naflex_patch_info(
         keep_indices: Optional[torch.Tensor],
         patch_valid: Optional[torch.Tensor],
         patch_coord: Optional[torch.Tensor],
@@ -628,7 +628,6 @@ class NaFlexVit(AttentionEncoder):
             attn_mask: Optional[torch.Tensor],
             patch_mask: Optional[torch.Tensor] = None,
             keep_indices: Optional[torch.Tensor] = None,
-            return_indices: bool = False,
     ) -> Dict[str, Any]:
         """Patch + mask token + abs pos + ROPE + patch selection (keep_indices, dropout) + attention mask."""
         x, grid_size = self.embeds(
@@ -647,18 +646,11 @@ class NaFlexVit(AttentionEncoder):
             else:
                 assert False, 'Expected one of patch_coord or grid_size to be valid'
 
-        # Caller keep_indices or patch dropout (valid patches first in NaFlex mode). The kept tokens' patch_valid,
-        # patch_coord and axial rope embeddings follow the selection, mixed rope is selected per block.
-        x, keep_indices = self.patch_drop(
-            x,
-            keep_indices=keep_indices,
-            patch_mask=patch_mask,
-            allow_masked_dropout=return_indices,
-            patch_valid=patch_valid,
-        )
-        patch_valid, patch_coord = select_naflex_patch_info(keep_indices, patch_valid, patch_coord)
+        # Select before building attention masks or packing tokens.
+        x, keep_indices = self.patch_drop(x, keep_indices=keep_indices, patch_valid=patch_valid)
+        patch_valid, patch_coord = _select_naflex_patch_info(keep_indices, patch_valid, patch_coord)
         if rope_embeds is not None and not self.rope_is_mixed:
-            rope_embeds = select_rope_tokens(x, rope_embeds, keep_indices, patch_coord=patch_coord)
+            rope_embeds = _select_rope_tokens(x, rope_embeds, keep_indices, patch_coord=patch_coord)
 
         x = self.norm_pre(x)
         x, attn_mask, rope_embeds, varlen_meta = self._setup_attn_backend(x, attn_mask, patch_valid, rope_embeds)
@@ -688,10 +680,13 @@ class NaFlexVit(AttentionEncoder):
             rope_embeds: Any,
     ) -> Tuple[torch.Tensor, Any, Any, Optional[layers.VarlenMeta]]:
         """Prepare the attention mask and pack valid tokens and axial RoPE for varlen attention."""
-        if self.attn_backend in ('flex', 'varlen') and (attn_mask is not None or patch_valid is None):
+        # Symbolic inputs have no concrete device or optional masks. Use the
+        # dense path so the FX leaf resolves padding and explicit masks at runtime.
+        backend = 'sdpa' if isinstance(x, torch.fx.Proxy) else self.attn_backend
+        if backend in ('flex', 'varlen') and (attn_mask is not None or patch_valid is None):
             return x, attn_mask, rope_embeds, None
 
-        if self.attn_backend == 'flex' and x.device.type != 'cpu':
+        if backend == 'flex' and x.device.type != 'cpu':
             block_mask = layers.build_flex_padding_mask(
                 patch_valid,
                 num_prefix_tokens=self.num_prefix_tokens,
@@ -699,7 +694,7 @@ class NaFlexVit(AttentionEncoder):
             )
             return x, block_mask, rope_embeds, None
         if (
-                self.attn_backend == 'varlen' and x.device.type == 'cuda'
+                backend == 'varlen' and x.device.type == 'cuda'
                 and (x.dtype in (torch.float16, torch.bfloat16) or torch.is_autocast_enabled('cuda'))
         ):
             valid = patch_valid
@@ -742,8 +737,8 @@ class NaFlexVit(AttentionEncoder):
         intermediates = []
         for i, block in enumerate(self.blocks):
             if mixed_rope is not None:
-                rope = select_rope_tokens(
-                    x, next(mixed_rope), embeds['keep_indices'], rope_mixed=True, patch_coord=embeds['patch_coord'],
+                rope = _select_rope_tokens(
+                    x, next(mixed_rope), embeds['keep_indices'], patch_coord=embeds['patch_coord'],
                 )
                 if meta is not None:
                     rope = self._pack_rope(rope, meta)
@@ -786,15 +781,18 @@ class NaFlexVit(AttentionEncoder):
             patch_valid: Optional patch validity mask [B, N] for NaFlex mode.
             attn_mask: Optional attention mask, built from patch_valid if None.
             patch_mask: Optional bool mask [B, N] (or [B, H, W] in standard mode), True replaces the patch embedding
-                w/ the mask token. Raises with active patch dropout, see forward_intermediates(..., output_dict=True).
+                with the mask token. With random patch dropout use
+                forward_intermediates(..., output_fmt='NLC', output_dict=True).
             keep_indices: Optional patch indices [B, K] to keep, excluding prefix tokens. Overrides patch dropout.
-                In NaFlex mode keep sets may be ragged, empty slots hold -1 or point at padding.
+                In NaFlex mode keep sets with patch_valid may use -1 or padding for empty slots.
 
         Returns:
             Feature tensor, or a dict of 'patches' and the kept 'patch_valid' in NaFlex mode.
         """
         naflex_mode = patch_coord is not None
 
+        if self.patch_drop.training and self.patch_drop.prob > 0:
+            keep_indices = _check_patch_selection(keep_indices, patch_mask, drop_active=True)
         embeds = self._forward_embeds(
             x,
             patch_coord=patch_coord,
@@ -841,6 +839,7 @@ class NaFlexVit(AttentionEncoder):
         """
         assert output_fmt in ('NCHW', 'NLC'), 'Output format must be one of NCHW or NLC.'
         reshape = output_fmt == 'NCHW'
+        drop_active = self.patch_drop.training and self.patch_drop.prob > 0
         take_indices, max_index = feature_take_indices(len(self.blocks), indices)
         if isinstance(x, dict):
             patch_coord = x['patch_coord']
@@ -857,7 +856,7 @@ class NaFlexVit(AttentionEncoder):
                     'output_fmt="NCHW" is not supported for NaFlex inputs, use "NLC". '
                     'Per-sample grids vary; reconstruct spatial maps downstream via patch_coord.'
                 )
-            if not output_dict and keep_indices is None and self.training and self.patch_drop.prob > 0:
+            if not output_dict and keep_indices is None and drop_active:
                 # Patch dropout gathers the token sequence, so the input patch_valid no longer aligns with the
                 # returned tokens. The gathered mask is only surfaced in dict output mode.
                 raise ValueError(
@@ -868,6 +867,7 @@ class NaFlexVit(AttentionEncoder):
             height, width = x.shape[-2:]
             H, W = self.embeds.dynamic_feat_size((height, width))
 
+        keep_indices = _check_patch_selection(keep_indices, patch_mask, drop_active, output_dict, reshape)
         embeds = self._forward_embeds(
             x,
             patch_coord=patch_coord,
@@ -875,13 +875,10 @@ class NaFlexVit(AttentionEncoder):
             attn_mask=attn_mask,
             patch_mask=patch_mask,
             keep_indices=keep_indices,
-            return_indices=output_dict,
         )
         keep_indices = embeds['keep_indices']
         patch_valid = embeds['patch_valid']
         patch_coord = embeds['patch_coord']
-        if reshape:
-            embeds['patches'] = assert_full_patch_grid(embeds['patches'], keep_indices)
         x, intermediates = self._forward_blocks(
             embeds, take_indices, norm=norm, stop_at=max_index if stop_early else None,
             intermediates_only=intermediates_only,

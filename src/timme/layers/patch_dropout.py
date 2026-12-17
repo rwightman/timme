@@ -18,7 +18,7 @@ def sample_keep_indices(
         prob: float,
         ordered: bool = False,
         device: Optional[torch.device] = None,
-        valid: Optional[torch.Tensor] = None,
+        patch_valid: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
     """Sample unique patch indices, keeping the same fraction of each sample's valid patches.
 
@@ -26,14 +26,15 @@ def sample_keep_indices(
     of padding patches so their validity can be gathered like any other token.
     """
     num_keep = max(1, int(num_patches * (1. - prob)))
-    if valid is None:
+    if patch_valid is None:
         # Match timm's patch dropout RNG for ordinary images.
         indices = torch.randn(batch_size, num_patches, device=device).argsort(dim=1)[:, :num_keep]
     else:
+        valid = patch_valid.to(torch.bool)
         noise = torch.rand(batch_size, num_patches, device=valid.device)
-        order = torch.where(valid.bool(), noise, noise + 2.).argsort(dim=1)
+        order = torch.where(valid, noise, noise + 2.).argsort(dim=1)
         # In each row, take the first K valid entries followed by the first padding entries.
-        count = valid.bool().sum(dim=1, keepdim=True)
+        count = valid.sum(dim=1, keepdim=True)
         keep = (count * num_keep // num_patches).clamp(min=1).minimum(count)
         slots = torch.arange(num_keep, device=valid.device)
         positions = torch.where(slots < keep, slots, slots + count - keep)
@@ -74,6 +75,7 @@ def scatter_patch_tokens(
     batch, _, dim = x.shape
     valid = keep_indices_valid(keep_indices, patch_valid)
     index = keep_indices.masked_fill(~valid, num_patches).unsqueeze(-1).expand_as(x)
+    # Send empty slots to one disposable position outside the grid.
     shape = (batch, num_patches + 1, dim)
     if fill is None:
         out = x.new_zeros(shape)
@@ -85,10 +87,22 @@ def scatter_patch_tokens(
 
 @register_notrace_function
 @torch.fx.wrap
-def assert_full_patch_grid(x: torch.Tensor, keep_indices: Optional[torch.Tensor]) -> torch.Tensor:
-    """Require a full spatial grid for NCHW intermediates."""
-    _assert(keep_indices is None, 'Selected tokens (keep_indices, patch dropout) require NLC output.')
-    return x
+def _check_patch_selection(
+        keep_indices: Optional[torch.Tensor],
+        patch_mask: Optional[torch.Tensor],
+        drop_active: bool,
+        output_dict: bool = False,
+        reshape: bool = False,
+) -> Optional[torch.Tensor]:
+    """Check the model output contract before selection, including optional FX inputs."""
+    if drop_active and keep_indices is None and patch_mask is not None and not output_dict:
+        raise ValueError(
+            "With patch_mask and active patch dropout, pass explicit keep_indices or use "
+            "forward_intermediates(..., output_fmt='NLC', output_dict=True) to recover sampled indices."
+        )
+    if reshape:
+        _assert(keep_indices is None and not drop_active, 'Selected tokens require NLC output.')
+    return keep_indices
 
 
 @register_notrace_function
@@ -118,49 +132,45 @@ def _select_patches(
         num_prefix_tokens: int,
         ordered: bool,
         keep_indices: Optional[torch.Tensor],
-        patch_mask: Optional[torch.Tensor],
-        allow_masked_dropout: bool,
         patch_valid: Optional[torch.Tensor],
 ) -> Tuple[torch.Tensor, Optional[torch.Tensor]]:
+    """Apply explicit patch selection or ordinary patch dropout.
+
+    Explicit indices override dropout in both train and eval. With patch_valid,
+    negative slots are allowed. Gather validity separately with keep_indices_valid.
+    Automatic dropout retains its original uniform sampling over the whole sequence.
+    For per-image masked sampling pass sample_keep_indices(..., patch_valid=patch_valid).
+    """
     if keep_indices is None:
         if not prob:
             return x, None
-        if patch_mask is not None and not allow_masked_dropout:
-            raise ValueError(
-                'Using patch_mask with patch dropout requires explicit keep_indices or '
-                'forward_intermediates(..., output_dict=True) to return sampled indices.'
-            )
         keep_indices = sample_keep_indices(
-            x.shape[0], x.shape[1] - num_prefix_tokens, prob, ordered, device=x.device, valid=patch_valid,
+            x.shape[0], x.shape[1] - num_prefix_tokens, prob, ordered, device=x.device,
         )
     index = keep_indices.clamp_min(0) if patch_valid is not None else keep_indices
     return select_patch_tokens(x, index, num_prefix_tokens), keep_indices
 
 
 class PatchDropoutWithIndices(_PatchDropoutWithIndices):
-    """Allow explicit patch selection to override random patch dropout, including in eval."""
+    """Support explicit patch selection on releases without the MIM hooks."""
 
     def forward(
             self,
             x: torch.Tensor,
             keep_indices: Optional[torch.Tensor] = None,
-            patch_mask: Optional[torch.Tensor] = None,
-            allow_masked_dropout: bool = False,
             patch_valid: Optional[torch.Tensor] = None,
     ) -> Tuple[torch.Tensor, Optional[torch.Tensor]]:
         return _select_patches(
-            x, self.prob if self.training else 0., self.num_prefix_tokens, self.ordered,
-            keep_indices, patch_mask, allow_masked_dropout, patch_valid,
+            x, self.prob if self.training else 0., self.num_prefix_tokens, self.ordered, keep_indices, patch_valid,
         )
 
 
 @register_notrace_function
 @torch.fx.wrap
-def select_rope_tokens(
+def _select_rope_tokens(
         x: torch.Tensor,
         rope: torch.Tensor,
         keep_indices: Optional[torch.Tensor],
-        rope_mixed: bool = False,
         patch_coord: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
     """Align RoPE with selected patches, preserving depth for mixed EVA and heads for NaFlex."""
@@ -168,9 +178,8 @@ def select_rope_tokens(
         return rope
     batched = patch_coord is not None
     rope = apply_keep_indices_nlc(x, rope, keep_indices.clamp_min(0), pos_embed_has_batch=batched)
-    if batched:
-        return rope
-    if rope_mixed:
-        # EVA stores all blocks (D, H, N, C), NaFlex iterates one block (H, N, C) at a time.
-        return rope.transpose(0, 1) if rope.ndim == 5 else rope
-    return rope.unsqueeze(1)
+    if rope.ndim == 3:  # shared axial positions, add the head axis
+        return rope.unsqueeze(1)
+    if rope.ndim == 5:  # EVA stores all mixed RoPE blocks with depth first
+        return rope.transpose(0, 1)
+    return rope  # per-block (B, heads, N, C)

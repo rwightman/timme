@@ -45,14 +45,15 @@ from ..arch import (
     fx_traceable_kwargs,
 )
 from ..heads import TokenAttentionHead, TokenLinearHead
-from ..layers import PatchDropoutWithIndices, apply_patch_mask, assert_full_patch_grid, select_rope_tokens
+from ..layers import PatchDropoutWithIndices, apply_patch_mask
+from ..layers.patch_dropout import _check_patch_selection, _select_rope_tokens
 from ._attention import AttentionEncoder, resolve_attention
 from ._masking import filter_mask_token
 
 # FX leaves called by name from this module, torch.fx.wrap on the definition only covers its own module
 torch.fx.wrap('apply_patch_mask')
-torch.fx.wrap('assert_full_patch_grid')
-torch.fx.wrap('select_rope_tokens')
+torch.fx.wrap('_check_patch_selection')
+torch.fx.wrap('_select_rope_tokens')
 
 
 # ======================================================================
@@ -491,23 +492,12 @@ class Eva(AttentionEncoder):
             self,
             x: torch.Tensor,
             rot_pos_embed: Optional[torch.Tensor],
-            patch_mask: Optional[torch.Tensor] = None,
-            keep_indices: Optional[torch.Tensor] = None,
-            return_indices: bool = False,
+            keep_indices: Optional[torch.Tensor],
     ) -> Tuple[torch.Tensor, Optional[torch.Tensor], Optional[torch.Tensor]]:
-        """Apply caller keep_indices, or patch dropout, to the position embedded tokens and rotary embeddings.
-
-        Patch dropout reorders and drops tokens, outputs no longer align with a patch_mask unless the dropout
-        indices are returned (return_indices=True), otherwise patch_mask with active dropout raises.
-
-        Returns:
-            Tuple of (tokens, rot_pos_embed, keep_indices). keep_indices is the caller's or the sampled patch
-            dropout indices, None when no tokens were selected.
-        """
-        x, keep_indices = self.patch_drop(
-            x, keep_indices=keep_indices, patch_mask=patch_mask, allow_masked_dropout=return_indices)
+        """Select the same sequence of patches and rotary positions."""
+        x, keep_indices = self.patch_drop(x, keep_indices=keep_indices)
         if rot_pos_embed is not None:
-            rot_pos_embed = select_rope_tokens(x, rot_pos_embed, keep_indices, self.rope_mixed)
+            rot_pos_embed = _select_rope_tokens(x, rot_pos_embed, keep_indices)
         return x, rot_pos_embed, keep_indices
 
     # ------------------------------------------------------------------
@@ -530,14 +520,16 @@ class Eva(AttentionEncoder):
             is_causal: Use causal attention.
             patch_mask: Optional bool mask (B, N) or (B, H, W), True replaces the patch embedding w/ mask_token
                 before the position embedding. Raises with active patch dropout, see
-                forward_intermediates(..., output_dict=True).
+                forward_intermediates(..., output_fmt='NLC', output_dict=True).
             keep_indices: Optional patch indices (B, K) to keep, excluding prefix tokens, others are dropped after
                 the position embedding (MAE style). Overrides patch dropout.
         """
         x = self.patch_embed(x)
         x = apply_patch_mask(x, patch_mask, self.mask_token)
         x, rot_pos_embed = self._pos_embed(x)
-        x, rot_pos_embed, _ = self._drop_patches(x, rot_pos_embed, patch_mask, keep_indices)
+        if self.patch_drop.training and self.patch_drop.prob > 0:
+            keep_indices = _check_patch_selection(keep_indices, patch_mask, drop_active=True)
+        x, rot_pos_embed, _ = self._drop_patches(x, rot_pos_embed, keep_indices)
         x = self.norm_pre(x)
 
         do_checkpointing = self.grad_checkpointing and not torch.jit.is_scripting()
@@ -586,7 +578,7 @@ class Eva(AttentionEncoder):
             attn_mask: Optional attention mask, sized for the kept sequence if keep_indices is used.
             is_causal: Use causal attention.
             patch_mask: Optional bool mask (B, N) or (B, H, W), True replaces the patch embedding w/ mask_token.
-                Raises with active patch dropout unless output_dict is set (keep_indices are returned).
+                With random patch dropout, use output_fmt='NLC' and output_dict=True to recover indices.
             keep_indices: Optional patch indices (B, K) to keep, excluding prefix tokens. Overrides patch dropout.
         """
         assert output_fmt in ('NCHW', 'NLC'), 'Output format for EVA-ViT features must be NCHW or NLC.'
@@ -598,10 +590,10 @@ class Eva(AttentionEncoder):
         x = self.patch_embed(x)
         x = apply_patch_mask(x, patch_mask, self.mask_token)
         x, rot_pos_embed = self._pos_embed(x)
-        x, rot_pos_embed, keep_indices = self._drop_patches(
-            x, rot_pos_embed, patch_mask, keep_indices, return_indices=output_dict)
-        if reshape:
-            x = assert_full_patch_grid(x, keep_indices)
+        keep_indices = _check_patch_selection(
+            keep_indices, patch_mask, self.patch_drop.training and self.patch_drop.prob > 0, output_dict, reshape,
+        )
+        x, rot_pos_embed, keep_indices = self._drop_patches(x, rot_pos_embed, keep_indices)
         x = self.norm_pre(x)
 
         if torch.jit.is_scripting() or not stop_early:
