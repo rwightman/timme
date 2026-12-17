@@ -6,8 +6,8 @@ like LeJEPA, DINO, SimCLR, etc.
 Two batch layouts are produced:
 - ``MultiViewCollator``: same-resolution views stacked as ``[B, V, C, H, W]``.
 - ``MultiCropCollator``: DINO-style global + local crops at two resolutions, as a dict
-  ``{'global': [B, Vg, C, H, W], 'local': [B, Vl, C, h, w]}``. The dict leaves room for
-  extra per-view fields (e.g. iBOT patch masks for the global crops).
+  ``{'global': [B, Vg, C, H, W], 'local': [B, Vl, C, h, w]}``, plus optional iBOT / DINOv2
+  style patch masks for the global crops as ``'global_mask': [B, Vg, N]``.
 """
 
 from typing import Callable, Dict, List, Optional, Sequence, Tuple, Union
@@ -143,7 +143,23 @@ class MultiCropCollator:
 
     Returns ``({'global': [B, Vg, C, H, W], 'local': [B, Vl, C, h, w]}, targets)``, ``'local'``
     is only present when the transform produced local crops.
+
+    Args:
+        mask_generator: Optional patch mask generator (e.g. ``timme.data.PatchMaskGenerator``) called as
+            ``mask_generator(batch_size=B * Vg, grid_size=(H // ph, W // pw))``. Adds
+            ``'global_mask': [B, Vg, N]`` bool patch masks for the global crops (iBOT, DINOv2).
+        patch_size: Encoder patch size, required with mask_generator.
     """
+
+    def __init__(
+            self,
+            mask_generator: Optional[Callable] = None,
+            patch_size: Optional[Union[int, Tuple[int, int]]] = None,
+    ):
+        if mask_generator is not None and patch_size is None:
+            raise ValueError('MultiCropCollator needs patch_size to generate patch masks.')
+        self.mask_generator = mask_generator
+        self.patch_size = (patch_size, patch_size) if isinstance(patch_size, int) else patch_size
 
     def __call__(self, batch):
         targets = torch.tensor([target for _, target in batch])
@@ -151,6 +167,11 @@ class MultiCropCollator:
             k: torch.stack([torch.stack(views[k]) for views, _ in batch])
             for k in batch[0][0].keys()
         }
+        if self.mask_generator is not None:
+            B, Vg, _, H, W = images['global'].shape
+            grid_size = (H // self.patch_size[0], W // self.patch_size[1])
+            masks = self.mask_generator(batch_size=B * Vg, grid_size=grid_size)
+            images['global_mask'] = masks.reshape(B, Vg, -1)
         return images, targets
 
 

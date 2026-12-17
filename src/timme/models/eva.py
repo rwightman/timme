@@ -24,9 +24,7 @@ import torch.nn as nn
 from timm.layers import (
     AttentionPoolLatent,
     LayerNorm,
-    PatchDropoutWithIndices,
     PatchEmbed,
-    apply_keep_indices_nlc,
     calculate_drop_path_rates,
     create_rope_embed,
     get_norm_layer,
@@ -44,9 +42,18 @@ from ..arch import (
     ConfigMixin,
     ImageClassifier,
     WeightLayout,
+    fx_traceable_kwargs,
 )
 from ..heads import TokenAttentionHead, TokenLinearHead
+from ..layers import PatchDropoutWithIndices, apply_patch_mask
+from ..layers.patch_dropout import _check_patch_selection, _select_rope_tokens
 from ._attention import AttentionEncoder, resolve_attention
+from ._masking import filter_mask_token
+
+# FX leaves called by name from this module, torch.fx.wrap on the definition only covers its own module
+torch.fx.wrap('apply_patch_mask')
+torch.fx.wrap('_check_patch_selection')
+torch.fx.wrap('_select_rope_tokens')
 
 
 # ======================================================================
@@ -103,6 +110,7 @@ class EvaCfg(ConfigMixin):
     # Tokens
     class_token: bool = True
     num_reg_tokens: int = 0
+    mask_token: bool = False  # learnable mask token for masked image modelling (patch_mask)
     no_embed_class: bool = False
 
     # Position embeddings
@@ -236,6 +244,7 @@ class Eva(AttentionEncoder):
             nn.Parameter(torch.empty(1, cfg.num_reg_tokens, cfg.embed_dim, **dd)) if cfg.num_reg_tokens else None
         )
         self.cls_embed = cfg.class_token and self.reg_token is None
+        self.mask_token = nn.Parameter(torch.empty(1, 1, cfg.embed_dim, **dd)) if cfg.mask_token else None
 
         # Abs pos embed
         num_pos_tokens = num_patches if cfg.no_embed_class else num_patches + self.num_prefix_tokens
@@ -243,13 +252,8 @@ class Eva(AttentionEncoder):
             nn.Parameter(torch.empty(1, num_pos_tokens, cfg.embed_dim, **dd)) if cfg.use_abs_pos_emb else None
         )
         self.pos_drop = nn.Dropout(p=cfg.pos_drop_rate)
-        if cfg.patch_drop_rate > 0:
-            self.patch_drop = PatchDropoutWithIndices(
-                cfg.patch_drop_rate,
-                num_prefix_tokens=self.num_prefix_tokens,
-            )
-        else:
-            self.patch_drop = None
+        # always created (prob=0 when disabled), also applies caller keep_indices
+        self.patch_drop = PatchDropoutWithIndices(cfg.patch_drop_rate, num_prefix_tokens=self.num_prefix_tokens)
 
         # ROPE
         self.rope_mixed = False
@@ -372,6 +376,8 @@ class Eva(AttentionEncoder):
             trunc_normal_(self.cls_token, std=0.02)
         if self.reg_token is not None:
             trunc_normal_(self.reg_token, std=0.02)
+        if self.mask_token is not None:
+            nn.init.zeros_(self.mask_token)
         self.fix_init_weight()
 
     def fix_init_weight(self) -> None:
@@ -393,7 +399,7 @@ class Eva(AttentionEncoder):
 
     @torch.jit.ignore
     def no_weight_decay(self) -> Set[str]:
-        nwd = {'pos_embed', 'cls_token', 'reg_token'}
+        nwd = {'pos_embed', 'cls_token', 'reg_token', 'mask_token'}
         if self.rope is not None and hasattr(self.rope, 'no_weight_decay'):
             nwd.update(f'rope.{p}' for p in self.rope.no_weight_decay())
         return nwd
@@ -405,7 +411,7 @@ class Eva(AttentionEncoder):
     @torch.jit.ignore
     def group_matcher(self, coarse: bool = False) -> Dict[str, Any]:
         return dict(
-            stem=r'^cls_token|reg_token|pos_embed|patch_embed|norm_pre',
+            stem=r'^cls_token|reg_token|mask_token|pos_embed|patch_embed|norm_pre',
             blocks=[(r'^blocks\.(\d+)', None), (r'^norm', (99999,))],
         )
 
@@ -480,17 +486,19 @@ class Eva(AttentionEncoder):
                 x = x + pos_embed
 
         x = self.pos_drop(x)
-
-        if self.patch_drop is not None:
-            x, keep_indices = self.patch_drop(x)
-            if rot_pos_embed is not None and keep_indices is not None:
-                rot_pos_embed = apply_keep_indices_nlc(x, rot_pos_embed, keep_indices)
-                if self.rope_mixed:
-                    rot_pos_embed = rot_pos_embed.transpose(0, 1)
-                else:
-                    rot_pos_embed = rot_pos_embed.unsqueeze(1)
-
         return x, rot_pos_embed
+
+    def _drop_patches(
+            self,
+            x: torch.Tensor,
+            rot_pos_embed: Optional[torch.Tensor],
+            keep_indices: Optional[torch.Tensor],
+    ) -> Tuple[torch.Tensor, Optional[torch.Tensor], Optional[torch.Tensor]]:
+        """Select the same sequence of patches and rotary positions."""
+        x, keep_indices = self.patch_drop(x, keep_indices=keep_indices)
+        if rot_pos_embed is not None:
+            rot_pos_embed = _select_rope_tokens(x, rot_pos_embed, keep_indices)
+        return x, rot_pos_embed, keep_indices
 
     # ------------------------------------------------------------------
     # Forward
@@ -501,9 +509,27 @@ class Eva(AttentionEncoder):
             x: torch.Tensor,
             attn_mask: Optional[torch.Tensor] = None,
             is_causal: bool = False,
+            patch_mask: Optional[torch.Tensor] = None,
+            keep_indices: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
+        """Final-only fast path — (B, N, embed_dim) in NLC format.
+
+        Args:
+            x: Input images.
+            attn_mask: Optional attention mask, sized for the kept sequence if keep_indices is used.
+            is_causal: Use causal attention.
+            patch_mask: Optional bool mask (B, N) or (B, H, W), True replaces the patch embedding w/ mask_token
+                before the position embedding. Raises with active patch dropout, see
+                forward_intermediates(..., output_fmt='NLC', output_dict=True).
+            keep_indices: Optional patch indices (B, K) to keep, excluding prefix tokens, others are dropped after
+                the position embedding (MAE style). Overrides patch dropout.
+        """
         x = self.patch_embed(x)
+        x = apply_patch_mask(x, patch_mask, self.mask_token)
         x, rot_pos_embed = self._pos_embed(x)
+        if self.patch_drop.training and self.patch_drop.prob > 0:
+            keep_indices = _check_patch_selection(keep_indices, patch_mask, drop_active=True)
+        x, rot_pos_embed, _ = self._drop_patches(x, rot_pos_embed, keep_indices)
         x = self.norm_pre(x)
 
         do_checkpointing = self.grad_checkpointing and not torch.jit.is_scripting()
@@ -531,9 +557,30 @@ class Eva(AttentionEncoder):
             stop_early: bool = False,
             output_fmt: str = 'NCHW',
             intermediates_only: bool = False,
+            output_dict: bool = False,
             attn_mask: Optional[torch.Tensor] = None,
             is_causal: bool = False,
-    ) -> Union[List[torch.Tensor], Tuple[torch.Tensor, List[torch.Tensor]]]:
+            patch_mask: Optional[torch.Tensor] = None,
+            keep_indices: Optional[torch.Tensor] = None,
+    ) -> Union[List[torch.Tensor], Tuple[torch.Tensor, List[torch.Tensor]], Dict[str, Any]]:
+        """Forward features that returns intermediates.
+
+        Args:
+            x: Input images.
+            indices: Take last n blocks if int, all if None, select matching indices if sequence.
+            return_prefix_tokens: Return both prefix and spatial intermediate tokens.
+            norm: Apply the final norm to all intermediates.
+            stop_early: Stop iterating over blocks when the last desired intermediate is hit.
+            output_fmt: Shape of intermediate feature outputs, 'NCHW' or 'NLC'.
+            intermediates_only: Only return intermediate features.
+            output_dict: Return a dict with 'image_intermediates', optional 'image_intermediates_prefix',
+                'image_features' (unless intermediates_only) and 'keep_indices' (when tokens were selected).
+            attn_mask: Optional attention mask, sized for the kept sequence if keep_indices is used.
+            is_causal: Use causal attention.
+            patch_mask: Optional bool mask (B, N) or (B, H, W), True replaces the patch embedding w/ mask_token.
+                With random patch dropout, use output_fmt='NLC' and output_dict=True to recover indices.
+            keep_indices: Optional patch indices (B, K) to keep, excluding prefix tokens. Overrides patch dropout.
+        """
         assert output_fmt in ('NCHW', 'NLC'), 'Output format for EVA-ViT features must be NCHW or NLC.'
         reshape = output_fmt == 'NCHW'
         intermediates: List[torch.Tensor] = []
@@ -541,7 +588,12 @@ class Eva(AttentionEncoder):
 
         B, _, height, width = x.shape
         x = self.patch_embed(x)
+        x = apply_patch_mask(x, patch_mask, self.mask_token)
         x, rot_pos_embed = self._pos_embed(x)
+        keep_indices = _check_patch_selection(
+            keep_indices, patch_mask, self.patch_drop.training and self.patch_drop.prob > 0, output_dict, reshape,
+        )
+        x, rot_pos_embed, keep_indices = self._drop_patches(x, rot_pos_embed, keep_indices)
         x = self.norm_pre(x)
 
         if torch.jit.is_scripting() or not stop_early:
@@ -578,6 +630,16 @@ class Eva(AttentionEncoder):
             H, W = self.patch_embed.dynamic_feat_size((height, width))
             intermediates = [y.reshape(B, H, W, -1).permute(0, 3, 1, 2).contiguous() for y in intermediates]
 
+        if output_dict:
+            result_dict: Dict[str, Any] = {'image_intermediates': intermediates}
+            if prefix_tokens is not None and return_prefix_tokens:
+                result_dict['image_intermediates_prefix'] = prefix_tokens
+            if keep_indices is not None:
+                result_dict['keep_indices'] = keep_indices
+            if not intermediates_only:
+                result_dict['image_features'] = self.norm(x)
+            return result_dict
+
         if not torch.jit.is_scripting() and return_prefix_tokens and prefix_tokens is not None:
             intermediates = list(zip(intermediates, prefix_tokens))
 
@@ -601,8 +663,12 @@ class Eva(AttentionEncoder):
             x: torch.Tensor,
             attn_mask: Optional[torch.Tensor] = None,
             is_causal: bool = False,
+            patch_mask: Optional[torch.Tensor] = None,
+            keep_indices: Optional[torch.Tensor] = None,
             **kwargs,
     ) -> Union[torch.Tensor, List[torch.Tensor]]:
+        # attention / masked image modelling args explicit so they are FX traceable, other kwargs used eagerly
+        kwargs = fx_traceable_kwargs(kwargs)
         if self._out_indices is not None:
             return self.forward_intermediates(
                 x,
@@ -610,9 +676,18 @@ class Eva(AttentionEncoder):
                 intermediates_only=True,
                 attn_mask=attn_mask,
                 is_causal=is_causal,
+                patch_mask=patch_mask,
+                keep_indices=keep_indices,
                 **kwargs,
             )
-        return self._forward_features(x, attn_mask=attn_mask, is_causal=is_causal)
+        return self._forward_features(
+            x,
+            attn_mask=attn_mask,
+            is_causal=is_causal,
+            patch_mask=patch_mask,
+            keep_indices=keep_indices,
+            **kwargs,
+        )
 
 
 # ======================================================================
@@ -624,6 +699,7 @@ EVA_WEIGHT_LAYOUT = WeightLayout(
         'patch_embed',
         'cls_token',
         'reg_token',
+        'mask_token',
         'pos_embed',
         'pos_drop',
         'patch_drop',
@@ -1195,7 +1271,7 @@ def build_eva_classifier(
 
 def _eva_filter_fn(state_dict, model):
     target = getattr(model, 'encoder', model)
-    return _timm1_eva_filter_fn(state_dict, target)
+    return filter_mask_token(_timm1_eva_filter_fn, state_dict, target)
 
 
 from ._factory import register_family  # noqa: E402

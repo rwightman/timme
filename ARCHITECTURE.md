@@ -15,6 +15,7 @@ src/timme/
 │   ├── __init__.py            # imports each family (triggers registration), exports configs
 │   ├── _factory.py            # _FamilyEntry, register_family, create_model, create_encoder
 │   ├── _attention.py          # shared transformer backend selection and switching
+│   ├── _masking.py            # mask token checkpoint compatibility
 │   ├── resnet.py              # ResNetCfg + ResNet + RESNET_CFGS + builders
 │   ├── vision_transformer.py  # VisionTransformerCfg + VisionTransformer + VIT_CFGS + builders
 │   ├── convnext.py            # ConvNeXtCfg + ConvNeXt + CONVNEXT_CFGS + builders
@@ -34,7 +35,7 @@ src/timme/
 │   ├── __init__.py
 │   ├── spatial.py             # 5 NCHW heads
 │   └── token.py               # 4 NLC heads
-└── layers/                    # shared layer primitives (currently empty; reuses timm.layers)
+└── layers/                    # patch masking and selection, with timm compatibility helpers
     └── __init__.py
 ```
 

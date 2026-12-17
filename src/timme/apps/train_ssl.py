@@ -4,7 +4,8 @@
 A modern, modular training script for self-supervised learning methods including:
 - NEPA (Next Embedding Prediction Architecture)
 - LeJEPA (Lean Joint-Embedding Predictive Architecture)
-- Future: JEPA, AIM, MAE-style methods
+- MAE and SimMIM masked pixel reconstruction
+- iBOT masked patch and cross-view image distillation
 
 CLI usage::
 
@@ -61,7 +62,8 @@ import yaml
 
 from timm import utils
 from timm.models import safe_model_name
-from timme.task import NEPATask, LeJEPATask, load_task_ema_checkpoint
+from timme.data import PatchMaskGenerator
+from timme.task import IBOTTask, LeJEPATask, MAETask, NEPATask, SimMIMTask, load_task_ema_checkpoint
 
 from timme.engine import (
     TrainConfig,
@@ -156,10 +158,11 @@ def create_ssl_task(
         ValueError: If ssl_method is not specified or unknown.
     """
     ssl_method = cfg.ssl.ssl_method
+    task_kwargs = dict(device=device_env.device, dtype=device_env.model_dtype, verbose=is_primary(device_env))
 
     if ssl_method is None:
         raise ValueError(
-            "SSL method must be specified with --ssl.ssl_method. Available methods: nepa, lejepa"
+            "SSL method must be specified with --ssl.ssl_method. Available methods: nepa, lejepa, mae, simmim, ibot"
         )
 
     if ssl_method == 'nepa':
@@ -184,9 +187,7 @@ def create_ssl_task(
             prefix_bidirectional=cfg.ssl.nepa_prefix_bidirectional,
             eval_pool=cfg.ssl.nepa_eval_pool,
             eval_causal=not cfg.ssl.nepa_eval_bidirectional,
-            device=device_env.device,
-            dtype=device_env.model_dtype,
-            verbose=is_primary(device_env),
+            **task_kwargs,
         )
 
         if is_primary(device_env):
@@ -208,9 +209,7 @@ def create_ssl_task(
             pool=cfg.ssl.lejepa_pool,
             sync_bn=device_env.distributed and cfg.device.sync_bn,
             seed=cfg.misc.seed,
-            device=device_env.device,
-            dtype=device_env.model_dtype,
-            verbose=is_primary(device_env),
+            **task_kwargs,
         )
 
         if is_primary(device_env):
@@ -218,21 +217,46 @@ def create_ssl_task(
                 f'Created LeJEPATask: proj_dim={cfg.ssl.lejepa_proj_dim}, lambda={cfg.ssl.lejepa_lamb}'
             )
 
-    # Future SSL methods can be added here:
-    # elif ssl_method == 'jepa':
-    #     task = JEPATask(...)
-    # elif ssl_method == 'aim':
-    #     task = AIMTask(...)
+    elif ssl_method == 'mae':
+        task = MAETask(
+            model,
+            mask_ratio=cfg.ssl.mae_mask_ratio,
+            decoder_dim=cfg.ssl.mae_decoder_dim,
+            decoder_depth=cfg.ssl.mae_decoder_depth,
+            decoder_heads=cfg.ssl.mae_decoder_heads,
+            norm_pix_loss=cfg.ssl.mae_norm_pix_loss,
+            **task_kwargs,
+        )
+    elif ssl_method == 'simmim':
+        task = SimMIMTask(model, mask_ratio=cfg.ssl.simmim_mask_ratio, **task_kwargs)
+    elif ssl_method == 'ibot':
+        if cfg.ema.model_ema_force_cpu:
+            raise ValueError('The iBOT teacher must run on the training device.')
+        task = IBOTTask(
+            model,
+            out_dim=cfg.ssl.ibot_out_dim,
+            hidden_dim=cfg.ssl.ibot_hidden_dim,
+            teacher_temp=cfg.ssl.ibot_teacher_temp,
+            student_temp=cfg.ssl.ibot_student_temp,
+            teacher_momentum=cfg.ssl.ibot_teacher_momentum,
+            center_momentum=cfg.ssl.ibot_center_momentum,
+            patch_weight=cfg.ssl.ibot_patch_weight,
+            ema_dtype=resolve_ema_dtype(cfg.ema, device_env.model_dtype),
+            seed=cfg.misc.seed,
+            **task_kwargs,
+        )
     else:
         raise ValueError(
-            f"Unknown SSL method: {ssl_method}. Available methods: nepa, lejepa"
+            f"Unknown SSL method: {ssl_method}. Available methods: nepa, lejepa, mae, simmim, ibot"
         )
 
     return task
 
 
 def _encoder_patch_size(model: nn.Module) -> Optional[int]:
-    patch_size = getattr(getattr(getattr(model, 'encoder', model), 'patch_embed', None), 'patch_size', None)
+    encoder = getattr(model, 'encoder', model)
+    embeds = getattr(encoder, 'patch_embed', getattr(encoder, 'embeds', None))
+    patch_size = getattr(embeds, 'patch_size', None)
     return patch_size[0] if isinstance(patch_size, (tuple, list)) else patch_size
 
 
@@ -288,7 +312,7 @@ def train_ssl(cfg: TrainConfig) -> Optional[float]:
     # Validate SSL method is specified
     if cfg.ssl.ssl_method is None:
         raise ValueError(
-            "SSL method must be specified in cfg.ssl.ssl_method. Available methods: nepa, lejepa"
+            "SSL method must be specified in cfg.ssl.ssl_method. Available methods: nepa, lejepa, mae, simmim, ibot"
         )
 
     # Setup device and distributed training
@@ -306,6 +330,12 @@ def train_ssl(cfg: TrainConfig) -> Optional[float]:
         _logger.info(f'Training on single device: {device_env.device}')
 
     _logger.info(f'SSL method: {cfg.ssl.ssl_method}')
+
+    ssl_method = cfg.ssl.ssl_method
+    if ssl_method in ('mae', 'simmim', 'ibot') and cfg.naflex.naflex_loader:
+        raise ValueError(f'{ssl_method} requires fixed-grid images. Disable naflex_loader.')
+    if ssl_method in ('simmim', 'ibot'):
+        cfg.model.model_kwargs.setdefault('mask_token', True)
 
     # Create a bare timme encoder for SSL. This is the key timme path:
     # tasks train representations directly, without a classifier wrapper/head.
@@ -328,11 +358,21 @@ def train_ssl(cfg: TrainConfig) -> Optional[float]:
     ssl_cfg = cfg
     # We could modify cfg here to disable mixup for SSL, but the task ignores targets anyway
 
-    ssl_method = cfg.ssl.ssl_method
     mixup_fn = None
     naflex_mode = False
 
-    if ssl_method == 'lejepa':
+    if ssl_method in ('lejepa', 'ibot'):
+        mask_generator = None
+        if ssl_method == 'ibot':
+            if cfg.ssl.num_views < 2:
+                raise ValueError('iBOT requires at least two global views.')
+            lo, hi = cfg.ssl.ibot_mask_ratio
+            if not (0 <= lo <= hi <= 1 and hi > 0 and 0 < cfg.ssl.ibot_mask_probability <= 1):
+                raise ValueError('iBOT needs a valid mask ratio range and positive mask probability up to one.')
+            mask_generator = PatchMaskGenerator(
+                mask_ratio=cfg.ssl.ibot_mask_ratio,
+                mask_probability=cfg.ssl.ibot_mask_probability,
+            )
         if cfg.naflex.naflex_loader:
             raise ValueError('naflex_loader is not supported with lejepa, the multi-view loader is fixed resolution.')
         if cfg.ssl.num_local_views:
@@ -356,6 +396,7 @@ def train_ssl(cfg: TrainConfig) -> Optional[float]:
             num_views=cfg.ssl.num_views,
             num_local_views=cfg.ssl.num_local_views,
             patch_size=_encoder_patch_size(model),
+            mask_generator=mask_generator,
         )
     else:
         if ssl_method == 'nepa' and cfg.naflex.naflex_loader:
@@ -407,7 +448,7 @@ def train_ssl(cfg: TrainConfig) -> Optional[float]:
 
     # Setup task-internal EMA (must be before DDP)
     ema_dtype = resolve_ema_dtype(cfg.ema, device_env.model_dtype)
-    if cfg.ema.model_ema:
+    if cfg.ema.model_ema and not task.has_ema():
         ema_device = 'cpu' if cfg.ema.model_ema_force_cpu else None
         task.setup_ema(
             decay=cfg.ema.model_ema_decay,
@@ -437,7 +478,7 @@ def train_ssl(cfg: TrainConfig) -> Optional[float]:
             device_env,
             no_resume_opt=cfg.model.no_resume_opt,
         )
-        if cfg.ema.model_ema:
+        if task.has_ema():
             load_task_ema_checkpoint(task, resume_path)
 
     # Prepare for distributed training
@@ -459,7 +500,7 @@ def train_ssl(cfg: TrainConfig) -> Optional[float]:
             backend=cfg.model.torchcompile,
             mode=cfg.model.torchcompile_mode,
         )
-        if cfg.ema.model_ema:
+        if task.has_ema():
             task.compile_ema(
                 backend=cfg.model.torchcompile,
                 mode=cfg.model.torchcompile_mode,
@@ -663,7 +704,7 @@ def main():
     # Handle the error case gracefully for CLI
     if cfg.ssl.ssl_method is None:
         _logger.error(
-            "SSL method must be specified. Use --ssl.ssl_method nepa or --ssl.ssl_method lejepa"
+            "SSL method must be specified. Use --ssl.ssl_method with nepa, lejepa, mae, simmim or ibot"
         )
         return
 
