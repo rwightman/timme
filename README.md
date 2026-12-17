@@ -174,6 +174,30 @@ model:
   model_kwargs: {rope_rescale_coords: 2.0}  # DINOv3 setting, also rope_shift_coords / rope_jitter_coords
 ```
 
+ViT, DeiT, EVA and NaFlexViT encoders take masked image modelling inputs (no task uses
+them yet). `mask_token=True` adds a mask token, `patch_mask` (B, N) replaces patches before
+the position embedding (BEiT / iBOT / DINOv2), and `keep_indices` (B, K) drops patches MAE
+style. `PatchMaskGenerator` makes per-sample block or random masks, also on NaFlex batches
+(`patch_coord` / `patch_valid`), and `MultiCropCollator(mask_generator=..., patch_size=16)`
+adds `'global_mask'` for the global crops:
+
+```python
+from timme.data import PatchMaskGenerator
+
+encoder = timme.create_encoder('vit_small_patch16_224', mask_token=True)
+generator = PatchMaskGenerator(mask_ratio=(0.1, 0.5), mask_probability=1.0)
+mask = generator(batch_size=x.shape[0], grid_size=(14, 14))
+features = encoder(x, patch_mask=mask)
+```
+
+With patch dropout, use `forward_intermediates(..., output_fmt='NLC', output_dict=True)`
+to get the sampled `keep_indices` alongside the features. Explicit indices override dropout.
+NaFlex batches can use `-1` for empty slots when `patch_valid` is provided. The returned
+`patch_valid` and `patch_coord` follow the selected patches.
+
+When timm includes the MIM hooks (`feat/mim-mask-hooks`), timme reuses them and
+enables the corresponding parity tests. Stock main and 1.0.32 use local masking helpers.
+
 Evaluate checkpoints:
 
 ```bash
@@ -264,7 +288,7 @@ Native apps currently include:
 - The remaining ~80 timm families. Each one needs the same wiring: encoder class + `WeightLayout` + builder + `register_family(...)`.
 - Many advanced application scripts from timm/OpenCLIP are not ported yet. Classification and SSL task apps are the active native paths.
 - Standalone hub story. timme reuses `timm.models._registry` for pretrained_cfg metadata and `timm.models._builder.load_pretrained` for downloads, so it depends on timm's hub integration today.
-- Most layer primitives still come from `timm.layers`. The local `timme.layers` package is reserved for shared primitives.
+- Most layer primitives still come from `timm.layers`. The local `timme.layers` package handles patch masking and selection.
 
 ## Roadmap
 
