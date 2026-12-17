@@ -153,3 +153,19 @@ def test_lejepa_knn_eval_pools_cnn_feature_maps():
     eval_task = task.get_eval_task(use_ema=False)
     eval_output = eval_task(torch.randn(2, 3, 64, 64), torch.tensor([0, 1]))
     assert eval_output['features'].shape == (2, encoder.output_dim)
+
+
+@pytest.mark.parametrize(('kwargs', 'size'), [
+    (dict(img_size=32), (3, 32, 32)),
+    (dict(input_size=(3, 32, 48), img_size=64), (3, 32, 48)),
+    (dict(model_kwargs={'img_size': 48}), (3, 48, 48)),
+])
+def test_ssl_encoder_matches_loader_size(kwargs: dict, size: tuple) -> None:
+    encoder, data_config = create_train_model(
+        ModelConfig(model='vit_tiny_patch16_224', **kwargs),
+        DeviceConfig(device='cpu'),
+        _cpu_env(),
+        target='encoder',
+    )
+    assert data_config['input_size'] == size
+    assert encoder(torch.randn(1, *size)).shape[1] == 1 + size[1] * size[2] // 256

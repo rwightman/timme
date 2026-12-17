@@ -86,16 +86,24 @@ def create_train_model(
     """
     # Resolve input channels
     in_chans = 3
-    if cfg.in_chans is not None:
-        in_chans = cfg.in_chans
-    elif cfg.input_size is not None:
+    if cfg.input_size is not None:
         in_chans = cfg.input_size[0]
+    elif cfg.in_chans is not None:
+        in_chans = cfg.in_chans
 
     if target not in ('classifier', 'encoder'):
         raise ValueError(f"Unknown model target '{target}'. Expected 'classifier' or 'encoder'.")
 
     # Build factory kwargs for pretrained loading
-    factory_kwargs = {}
+    factory_kwargs = dict(cfg.model_kwargs)
+    input_size = cfg.input_size
+    if input_size is not None:
+        factory_kwargs['img_size'] = tuple(input_size[-2:])
+    elif cfg.img_size is not None:
+        factory_kwargs['img_size'] = cfg.img_size
+    elif factory_kwargs.get('img_size') is not None:
+        size = factory_kwargs['img_size']
+        input_size = (in_chans, size, size) if isinstance(size, int) else (in_chans, *size)
     if cfg.pretrained_path:
         factory_kwargs['pretrained_cfg_overlay'] = dict(file=cfg.pretrained_path)
         if target == 'classifier':
@@ -117,7 +125,6 @@ def create_train_model(
             scriptable=cfg.torchscript,
             checkpoint_path=cfg.initial_checkpoint,
             **factory_kwargs,
-            **cfg.model_kwargs,
         )
     else:
         model = create_model(
@@ -134,7 +141,6 @@ def create_train_model(
             scriptable=cfg.torchscript,
             checkpoint_path=cfg.initial_checkpoint,
             **factory_kwargs,
-            **cfg.model_kwargs,
         )
 
     # Head initialization
@@ -162,7 +168,8 @@ def create_train_model(
     # Resolve data config from model
     data_config = resolve_data_config(
         {
-            'input_size': cfg.input_size,
+            'input_size': input_size,
+            'in_chans': in_chans,
             'img_size': cfg.img_size,
             'crop_pct': cfg.crop_pct,
             'mean': cfg.mean,
