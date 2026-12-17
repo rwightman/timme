@@ -10,6 +10,8 @@ from ._helpers import resume_task_checkpoint, load_task_ema_checkpoint
 from .classification import ClassificationTask, MultiLabelClassificationTask, resolve_classification_loss
 from .distillation import DistillationTeacher, LogitDistillationTask, FeatureDistillationTask
 from .eval_task import ClassificationEvalTask, EvalTask, MultiLabelEvalTask, SSLEvalTask
+from .ibot import IBOTTask
+from .mim import MAETask, SimMIMTask
 from .lejepa import LeJEPATask, SIGReg
 from .nepa import NEPATask
 from .token_distillation import TokenDistillationTeacher, TokenDistillationTask
@@ -31,6 +33,9 @@ __all__ = [
     'LeJEPATask',
     'SIGReg',
     'NEPATask',
+    'MAETask',
+    'SimMIMTask',
+    'IBOTTask',
     'TokenDistillationTeacher',
     'TokenDistillationTask',
 ]
