@@ -15,12 +15,15 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass
-from typing import Any, ClassVar, Dict, FrozenSet, List, Optional, Tuple, Union
+from types import SimpleNamespace
+from typing import Any, Callable, ClassVar, Dict, FrozenSet, List, Optional, Tuple, Union
 
 import torch
 import torch.nn as nn
 
+from timm import layers
 from timm.layers import (
+    register_notrace_function,
     AttentionPoolLatent,
     LayerNorm,
     Mlp,
@@ -47,10 +50,10 @@ from ..arch import (
     ArchTraits,
     ConfigMixin,
     ImageClassifier,
-    ImageEncoder,
     WeightLayout,
 )
 from ..heads import TokenAttentionHead, TokenLinearHead
+from ._attention import HAS_ATTENTION_FLEX, AttentionEncoder, resolve_backend
 
 
 # ======================================================================
@@ -153,9 +156,10 @@ class NaFlexVitCfg(ConfigMixin):
     # Layer types
     norm_layer: Optional[str] = None
     act_layer: Optional[str] = None
-    block_fn: Optional[str] = None
-    mlp_layer: Optional[str] = None
-    attn_layer: Optional[str] = None
+    block_fn: Optional[Callable] = None
+    mlp_layer: Optional[Callable] = None
+    attn_layer: Optional[Union[str, Callable]] = None
+    attn_backend: Optional[str] = None
 
     # EVA-style block support
     attn_type: str = 'standard'
@@ -183,12 +187,30 @@ class NaFlexVitCfg(ConfigMixin):
             self.num_kv_heads = tuple(self.num_kv_heads)
 
 
+@register_notrace_function
+@torch.fx.wrap
+def _resolve_dense_attn_mask(
+        attn_mask: Optional[torch.Tensor],
+        patch_valid: Optional[torch.Tensor],
+        num_prefix_tokens: int,
+        key_only: bool,
+        dtype: torch.dtype,
+) -> Optional[torch.Tensor]:
+    """Resolve an optional mask at runtime, including when FX traces it as a placeholder."""
+    if attn_mask is not None:
+        return attn_mask
+    return create_attention_mask(
+        patch_valid, num_prefix_tokens=num_prefix_tokens, symmetric=not key_only,
+        q_len=1 if key_only else None, dtype=dtype,
+    )
+
+
 # ======================================================================
 # Encoder
 # ======================================================================
 
 
-class NaFlexVit(ImageEncoder):
+class NaFlexVit(AttentionEncoder):
     """NaFlexVit encoder — encoder/head split.
 
     Owns the embedding stack (NaFlexEmbeds), optional ROPE module,
@@ -236,6 +258,10 @@ class NaFlexVit(ImageEncoder):
         self.use_key_only_attn_mask = cfg.use_key_only_attn_mask
         self.grad_checkpointing = False
 
+        self.attn_backend = self._resolve_backend(cfg.attn_backend)
+        if not HAS_ATTENTION_FLEX and cfg.attn_layer == 'flex':
+            raise ValueError("attn_layer='flex' requires timm with AttentionFlex support.")
+
         # NaFlexEmbeds — patch + abs pos + class/reg tokens, dynamic-shape aware
         self.embeds = NaFlexEmbeds(
             patch_size=cfg.patch_size,
@@ -260,6 +286,12 @@ class NaFlexVit(ImageEncoder):
             channels_last=cfg.patchify_channels_last,
             **dd,
         )
+        self.supports_patch_interpolation = self.embeds.supports_patch_interpolation
+        self._traits = dict(first_conv='embeds.proj', fixed_input_size=False)
+        if self.embeds.is_linear:
+            self._traits['first_conv_linear_patch'] = dict(
+                patch_size=tuple(self.embeds.patch_size), channels_last=self.embeds.channels_last,
+            )
         self.norm_pre = norm_layer(cfg.embed_dim, **dd) if cfg.pre_norm else nn.Identity()
 
         # ROPE — optional: mixed (per-layer learned freqs), axial, dinov3 or mrope (GenLIP-style interleaved)
@@ -340,8 +372,12 @@ class NaFlexVit(ImageEncoder):
 
         # Transformer blocks
         dpr = calculate_drop_path_rates(cfg.drop_path_rate, cfg.depth)
+        backend_kwargs = dict(attn_backend=self.attn_backend) if HAS_ATTENTION_FLEX else {}
+        block_cfg = cfg
+        if not HAS_ATTENTION_FLEX and cfg.attn_layer in ('legacy', 'standard'):
+            block_cfg = cfg.overlay(attn_layer=None)
         self.blocks = nn.Sequential(*[
-            _timm1_get_block_fn(cfg, i)(
+            _timm1_get_block_fn(block_cfg, i, **backend_kwargs)(
                 dim=cfg.embed_dim,
                 num_heads=cfg.num_heads,
                 mlp_ratio=cfg.mlp_ratio,
@@ -361,6 +397,8 @@ class NaFlexVit(ImageEncoder):
             for i in range(cfg.depth)
         ])
         patch_reduction = self.embeds.feat_ratio(as_scalar=True)
+        if cfg.attn_backend is not None:
+            self.set_attn_backend(cfg.attn_backend)
         self.feature_info = FeatureInfo(
             [dict(module=f'blocks.{i}', num_chs=cfg.embed_dim, reduction=patch_reduction) for i in range(cfg.depth)],
             out_indices=out_indices or (cfg.depth - 1,),
@@ -536,16 +574,8 @@ class NaFlexVit(ImageEncoder):
                 if not naflex_mode:
                     rope_embeds = rope_embeds.unsqueeze(1)
 
-        if attn_mask is None:
-            attn_mask = create_attention_mask(
-                patch_valid,
-                num_prefix_tokens=self.num_prefix_tokens,
-                symmetric=not self.use_key_only_attn_mask,
-                q_len=1 if self.use_key_only_attn_mask else None,
-                dtype=x.dtype,
-            )
-
         x = self.norm_pre(x)
+        x, attn_mask, rope_embeds, varlen_meta = self._setup_attn_backend(x, attn_mask, patch_valid, rope_embeds)
         return {
             'patches': x,
             'patch_valid': patch_valid,
@@ -553,7 +583,103 @@ class NaFlexVit(ImageEncoder):
             'attn_mask': attn_mask,
             'keep_indices': keep_indices,
             'naflex_mode': naflex_mode,
+            'varlen_meta': varlen_meta,
         }
+
+    def _resolve_backend(self, backend: Optional[str]) -> str:
+        backend = resolve_backend(backend, naflex=True)
+        if backend == 'varlen' and self.cfg.drop_path_rate:
+            raise ValueError("attn_backend='varlen' does not support drop_path_rate > 0.")
+        if backend in ('varlen', 'flex') and self.cfg.attn_drop_rate:
+            raise ValueError(f"attn_backend={backend!r} does not support attn_drop_rate > 0.")
+        return backend
+
+    def _setup_attn_backend(
+            self,
+            x: torch.Tensor,
+            attn_mask: Optional[torch.Tensor],
+            patch_valid: Optional[torch.Tensor],
+            rope_embeds: Any,
+    ) -> Tuple[torch.Tensor, Any, Any, Optional[layers.VarlenMeta]]:
+        """Prepare the attention mask and pack valid tokens and axial RoPE for varlen attention."""
+        if self.attn_backend in ('flex', 'varlen') and (attn_mask is not None or patch_valid is None):
+            return x, attn_mask, rope_embeds, None
+
+        if self.attn_backend == 'flex' and x.device.type != 'cpu':
+            block_mask = layers.build_flex_padding_mask(
+                patch_valid,
+                num_prefix_tokens=self.num_prefix_tokens,
+                symmetric=not self.use_key_only_attn_mask,
+            )
+            return x, block_mask, rope_embeds, None
+        if (
+                self.attn_backend == 'varlen' and x.device.type == 'cuda'
+                and (x.dtype in (torch.float16, torch.bfloat16) or torch.is_autocast_enabled('cuda'))
+        ):
+            valid = patch_valid
+            if self.num_prefix_tokens:
+                valid = torch.cat([valid.new_ones(valid.shape[0], self.num_prefix_tokens), valid], dim=1)
+            varlen_meta = layers.build_varlen_meta(valid)
+            x = layers.pack_tokens(x, varlen_meta)
+            if rope_embeds is not None and not self.rope_is_mixed:
+                rope_embeds = self._pack_rope(rope_embeds, varlen_meta)
+            return x, varlen_meta, rope_embeds, varlen_meta
+
+        attn_mask = _resolve_dense_attn_mask(
+            attn_mask, patch_valid, self.num_prefix_tokens, self.use_key_only_attn_mask, x.dtype,
+        )
+        return x, attn_mask, rope_embeds, None
+
+    def _pack_rope(self, rope: torch.Tensor, varlen_meta: layers.VarlenMeta) -> torch.Tensor:
+        """ Pack [B, H, N - num_prefix, D] ROPE embeds to [1, H, T, D] w/ identity rotation for prefix tokens. """
+        npt = self.num_prefix_tokens
+        if npt:
+            sin_shape = rope.shape[:-2] + (npt, rope.shape[-1] // 2)
+            identity = torch.cat([rope.new_zeros(sin_shape), rope.new_ones(sin_shape)], dim=-1)  # sin = 0, cos = 1
+            rope = torch.cat([identity, rope], dim=-2)
+        rope = rope.transpose(1, 2)  # B, N, H, D
+        return layers.pack_tokens(rope, varlen_meta).transpose(1, 2)
+
+    def _forward_blocks(
+            self,
+            embeds: Dict[str, Any],
+            take_indices: Optional[List[int]] = None,
+            norm: bool = False,
+            stop_at: Optional[int] = None,
+            intermediates_only: bool = False,
+    ) -> Tuple[torch.Tensor, List[torch.Tensor]]:
+        """Run both feature paths in the backend layout, restoring padding after normalization."""
+        x = embeds['patches']
+        rope = embeds['rope_embeds']
+        mixed_rope = iter(rope) if self.rope_is_mixed and rope is not None else None
+        meta = embeds['varlen_meta']
+        intermediates = []
+        for i, block in enumerate(self.blocks):
+            if mixed_rope is not None:
+                rope = next(mixed_rope)
+                if embeds['keep_indices'] is not None:
+                    rope = apply_keep_indices_nlc(
+                        x, rope, embeds['keep_indices'], pos_embed_has_batch=embeds['naflex_mode'],
+                    )
+                if meta is not None:
+                    rope = self._pack_rope(rope, meta)
+            kwargs = dict(attn_mask=embeds['attn_mask'])
+            if rope is not None:
+                kwargs['rope'] = rope
+            if self.grad_checkpointing and not torch.jit.is_scripting():
+                x = checkpoint(block, x, **kwargs)
+            else:
+                x = block(x, **kwargs)
+            if take_indices is not None and i in take_indices:
+                y = self.norm(x) if norm else x
+                intermediates.append(layers.unpack_tokens(y, meta) if meta is not None else y)
+            if stop_at is not None and i == stop_at:
+                break
+        if not intermediates_only:
+            x = self.norm(x)
+            if meta is not None:
+                x = layers.unpack_tokens(x, meta)
+        return x, intermediates
 
     # ------------------------------------------------------------------
     # Forward
@@ -574,40 +700,7 @@ class NaFlexVit(ImageEncoder):
             patch_valid=patch_valid,
             attn_mask=attn_mask,
         )
-        x = embeds['patches']
-        rope_embeds = embeds.get('rope_embeds', None)
-        keep_indices = embeds.get('keep_indices', None)
-        attn_mask = embeds.get('attn_mask', None)
-
-        do_checkpointing = self.grad_checkpointing and not torch.jit.is_scripting()
-        if self.rope_is_mixed and rope_embeds is not None:
-            for _i, (blk, rope_embed) in enumerate(zip(self.blocks, rope_embeds)):
-                if self.training and self.patch_drop is not None and keep_indices is not None:
-                    rope_embed = apply_keep_indices_nlc(
-                        x,
-                        rope_embed,
-                        keep_indices,
-                        pos_embed_has_batch=naflex_mode,
-                    )
-                if do_checkpointing:
-                    x = checkpoint(blk, x, rope=rope_embed, attn_mask=attn_mask)
-                else:
-                    x = blk(x, rope=rope_embed, attn_mask=attn_mask)
-        elif rope_embeds is not None:
-            for blk in self.blocks:
-                if do_checkpointing:
-                    x = checkpoint(blk, x, rope=rope_embeds, attn_mask=attn_mask)
-                else:
-                    x = blk(x, rope=rope_embeds, attn_mask=attn_mask)
-        else:
-            for blk in self.blocks:
-                if do_checkpointing:
-                    x = checkpoint(blk, x, attn_mask=attn_mask)
-                else:
-                    x = blk(x, attn_mask=attn_mask)
-
-        x = self.norm(x)
-
+        x, _ = self._forward_blocks(embeds)
         if naflex_mode:
             return {
                 'patches': x,
@@ -638,7 +731,6 @@ class NaFlexVit(ImageEncoder):
         """
         assert output_fmt in ('NCHW', 'NLC'), 'Output format must be one of NCHW or NLC.'
         reshape = output_fmt == 'NCHW'
-        intermediates: List[torch.Tensor] = []
         take_indices, max_index = feature_take_indices(len(self.blocks), indices)
         if isinstance(x, Dict):
             patch_coord = x['patch_coord']
@@ -671,48 +763,11 @@ class NaFlexVit(ImageEncoder):
             patch_valid=patch_valid,
             attn_mask=attn_mask,
         )
-        x = embeds['patches']
-        rope_embeds = embeds.get('rope_embeds', None)
-        keep_indices = embeds.get('keep_indices', None)
-        attn_mask = embeds.get('attn_mask', None)
-        # validity aligned with the token sequence (gathered through patch dropout)
-        patch_valid = embeds.get('patch_valid', patch_valid)
-
-        if torch.jit.is_scripting() or not stop_early:
-            blocks = self.blocks
-        else:
-            blocks = self.blocks[:max_index + 1]
-
-        do_checkpointing = self.grad_checkpointing and not torch.jit.is_scripting()
-        if self.rope_is_mixed and rope_embeds is not None:
-            for i, (blk, rope_embed) in enumerate(zip(blocks, rope_embeds)):
-                if self.training and self.patch_drop is not None and keep_indices is not None:
-                    rope_embed = apply_keep_indices_nlc(
-                        x,
-                        rope_embed,
-                        keep_indices,
-                        pos_embed_has_batch=embeds.get('naflex_mode', False),
-                    )
-                if do_checkpointing:
-                    x = checkpoint(blk, x, rope=rope_embed, attn_mask=attn_mask)
-                else:
-                    x = blk(x, rope=rope_embed, attn_mask=attn_mask)
-                if i in take_indices:
-                    intermediates.append(self.norm(x) if norm else x)
-        else:
-            for i, blk in enumerate(blocks):
-                if rope_embeds is not None:
-                    if do_checkpointing:
-                        x = checkpoint(blk, x, rope=rope_embeds, attn_mask=attn_mask)
-                    else:
-                        x = blk(x, rope=rope_embeds, attn_mask=attn_mask)
-                else:
-                    if do_checkpointing:
-                        x = checkpoint(blk, x, attn_mask=attn_mask)
-                    else:
-                        x = blk(x, attn_mask=attn_mask)
-                if i in take_indices:
-                    intermediates.append(self.norm(x) if norm else x)
+        patch_valid = embeds['patch_valid']
+        x, intermediates = self._forward_blocks(
+            embeds, take_indices, norm=norm, stop_at=max_index if stop_early else None,
+            intermediates_only=intermediates_only,
+        )
 
         if self.num_prefix_tokens:
             prefix_tokens = [y[:, 0:self.num_prefix_tokens] for y in intermediates]
@@ -731,7 +786,7 @@ class NaFlexVit(ImageEncoder):
                 # NaFlex mode: patch-only validity aligned with the spatial intermediates (padding excluded)
                 result_dict['patch_valid'] = patch_valid
             if not intermediates_only:
-                result_dict['image_features'] = self.norm(x)
+                result_dict['image_features'] = x
             return result_dict
 
         if not torch.jit.is_scripting() and return_prefix_tokens and prefix_tokens is not None:
@@ -739,7 +794,7 @@ class NaFlexVit(ImageEncoder):
 
         if intermediates_only:
             return intermediates
-        return self.norm(x), intermediates
+        return x, intermediates
 
     def prune_intermediate_layers(
             self,
@@ -991,7 +1046,7 @@ def create_naflexvit_head(
     """Pick TokenLinearHead (avg/token pool) or TokenAttentionHead (map pool)
     matching the encoder's cfg.global_pool."""
     cfg = encoder.cfg
-    pool_type = global_pool or cfg.global_pool or 'avg'
+    pool_type = cfg.global_pool if global_pool is None else global_pool
     embed_dim = encoder.output_dim
     norm_layer = get_norm_layer(cfg.norm_layer) or LayerNorm
     act_layer = get_act_layer(cfg.act_layer) or nn.GELU
@@ -1053,7 +1108,8 @@ def build_naflexvit_classifier(
         drop_rate: float = 0.0,
         **kwargs,
 ) -> ImageClassifier:
-    cfg = cfg.overlay(**kwargs)
+    if global_pool is not None:
+        cfg = cfg.overlay(global_pool=global_pool)
     encoder = NaFlexVit(cfg=cfg, **kwargs)
     head = create_naflexvit_head(
         encoder,
@@ -1061,14 +1117,20 @@ def build_naflexvit_classifier(
         global_pool=global_pool,
         drop_rate=drop_rate,
     )
-    return ImageClassifier(encoder, head)
+    model = ImageClassifier(encoder, head)
+    model._traits = dict(encoder._traits, first_conv='encoder.embeds.proj')
+    return model
 
 
 def _naflexvit_filter_fn(state_dict, model):
-    """Wrap timm1's checkpoint_filter_fn so its model-introspection lookups
-    (model.embeds.* shape checks) resolve against our encoder."""
+    """Expose the split embedding and attention pool to timm's checkpoint converter."""
     target = getattr(model, 'encoder', model)
-    return _timm1_naflexvit_filter_fn(state_dict, target)
+    pool = getattr(getattr(model, 'head', None), 'attn_pool', None)
+    if pool is None and not HAS_ATTENTION_FLEX:
+        # timm 1.0.32 predates the disabled-pool check.
+        state_dict = {k: v for k, v in state_dict.items() if not k.startswith('attn_pool.')}
+    view = SimpleNamespace(embeds=target.embeds, attn_pool=pool)
+    return _timm1_naflexvit_filter_fn(state_dict, view)
 
 
 from ._factory import register_family  # noqa: E402

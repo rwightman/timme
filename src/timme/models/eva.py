@@ -43,10 +43,10 @@ from ..arch import (
     ArchTraits,
     ConfigMixin,
     ImageClassifier,
-    ImageEncoder,
     WeightLayout,
 )
 from ..heads import TokenAttentionHead, TokenLinearHead
+from ._attention import AttentionEncoder, resolve_attention
 
 
 # ======================================================================
@@ -84,6 +84,8 @@ class EvaCfg(ConfigMixin):
     scale_mlp: bool = False
     scale_attn_inner: bool = False
     attn_type: str = 'eva'
+    attn_layer: Optional[Union[str, Callable]] = None
+    attn_backend: Optional[str] = None
 
     # Regularization (encoder-local)
     pos_drop_rate: float = 0.0
@@ -157,7 +159,7 @@ def _resolve_norm_layer(cfg: EvaCfg) -> Callable:
 # ======================================================================
 
 
-class Eva(ImageEncoder):
+class Eva(AttentionEncoder):
     """EVA / EVA02 / RoPE-ViT encoder.
 
     Owns: patch_embed, cls/reg tokens, abs pos_embed, rope module,
@@ -294,6 +296,7 @@ class Eva(ImageEncoder):
             num_kv_heads = (num_kv_heads,) * cfg.depth
         assert len(num_kv_heads) == cfg.depth, 'num_kv_heads sequence must have one entry per block'
 
+        attn_layer = resolve_attention(cfg.attn_layer, cfg.attn_backend, cfg.attn_type)
         dpr = calculate_drop_path_rates(cfg.drop_path_rate, cfg.depth)
         block_fn = EvaBlockPostNorm if cfg.use_post_norm else EvaBlock
         if cfg.use_post_norm:
@@ -329,11 +332,14 @@ class Eva(ImageEncoder):
                 drop_path=dpr[i],
                 norm_layer=norm_layer,
                 init_values=cfg.init_values,
+                **(dict(attn_layer=attn_layer) if attn_layer is not None else {}),
                 **_block_kwargs(i),
                 **dd,
             )
             for i in range(cfg.depth)
         ])
+        if cfg.attn_backend is not None:
+            self.set_attn_backend(cfg.attn_backend)
         self.feature_info = FeatureInfo(
             [dict(module=f'blocks.{i}', num_chs=cfg.embed_dim, reduction=r) for i in range(cfg.depth)],
             out_indices=out_indices or (cfg.depth - 1,),

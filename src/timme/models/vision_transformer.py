@@ -38,16 +38,16 @@ from timm.layers.norm import LayerNorm
 from timm.models._features import FeatureInfo, feature_take_indices
 from timm.models._manipulate import checkpoint, checkpoint_seq
 from timm.models.vision_transformer import (
-    Attention,
     Block,
     calculate_drop_path_rates,
     get_init_weights_vit,
     named_apply,
 )
 
-from ..arch import ArchTraits, ImageEncoder, ImageClassifier, WeightLayout
+from ..arch import ArchTraits, ImageClassifier, WeightLayout
 from ..arch import ConfigMixin
 from ..heads import TokenLinearHead, TokenAttentionHead
+from ._attention import AttentionEncoder, resolve_attention
 
 
 # ======================================================================
@@ -109,7 +109,8 @@ class VisionTransformerCfg(ConfigMixin):
     act_layer: str = 'gelu'
     block_fn: str = 'Block'
     mlp_layer: str = 'Mlp'
-    attn_layer: str = 'Attention'
+    attn_layer: Optional[Union[str, Callable]] = None
+    attn_backend: Optional[str] = None
     embed_layer: str = 'PatchEmbed'
 
     # Architecture knobs
@@ -134,7 +135,6 @@ _LAYER_REGISTRY = {
     'Block': Block,
     'Mlp': Mlp,
     'SwiGLUPacked': SwiGLUPacked,
-    'Attention': Attention,
     'PatchEmbed': PatchEmbed,
 }
 
@@ -154,7 +154,7 @@ def _resolve_norm_layer(norm_layer: Optional[LayerType], eps: Optional[float] = 
     return partial(norm_layer, eps=eps) if eps is not None else norm_layer
 
 
-class VisionTransformer(ImageEncoder):
+class VisionTransformer(AttentionEncoder):
     """Vision Transformer encoder.
 
     Everything through the final norm. No pooling, no classifier.
@@ -200,7 +200,7 @@ class VisionTransformer(ImageEncoder):
         act_layer = get_act_layer(cfg.act_layer) or nn.GELU
         block_fn = _resolve_layer(cfg.block_fn, Block)
         mlp_layer = _resolve_layer(cfg.mlp_layer, Mlp)
-        attn_layer_cls = _resolve_layer(cfg.attn_layer, Attention)
+        attn_layer_cls = resolve_attention(cfg.attn_layer, cfg.attn_backend)
         embed_layer = _resolve_layer(cfg.embed_layer, PatchEmbed)
 
         self.cfg = cfg
@@ -277,6 +277,8 @@ class VisionTransformer(ImageEncoder):
             )
             for i in range(cfg.depth)
         ])
+        if cfg.attn_backend is not None:
+            self.set_attn_backend(cfg.attn_backend)
         self.feature_info = FeatureInfo(
             [dict(module=f'blocks.{i}', num_chs=embed_dim, reduction=reduction) for i in range(cfg.depth)],
             out_indices=out_indices or (cfg.depth - 1,),

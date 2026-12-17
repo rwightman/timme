@@ -17,11 +17,16 @@ timm models are wonderful but each one is a monolithic `nn.Module` with `forward
 ## Install
 
 ```bash
-pip install timme         # not yet on PyPI; for now:
-pip install -e .          # from a clone
+python -m pip install -e .
 ```
 
-Runtime dependency: `timm>=1.0`, `torch>=2.0`.
+The release baseline is `timm>=1.0.32` with `torch>=2.0`. To use AttentionFlex,
+install a timm checkout that includes it, such as current main, in the same
+environment.
+
+```bash
+python -m pip install -e ../pytorch-image-models
+```
 
 ## Usage
 
@@ -57,6 +62,30 @@ Swap heads or change `num_classes` / `in_chans`:
 model = timme.create_model('resnet50.a1_in1k', pretrained=True, num_classes=10)
 model = timme.create_model('resnet50.a1_in1k', pretrained=True, in_chans=1)
 ```
+
+### Attention backends
+
+ViT, DeiT, EVA and NaFlexViT accept `attn_backend` through both factories and
+the training apps' `model.model_kwargs`. The classifier setter also switches
+the dense attention pool in the head.
+
+```python
+encoder = timme.create_encoder('vit_tiny_patch16_224', attn_backend='sdpa')
+encoder.set_attn_backend('eager')
+features = encoder(x, is_causal=True)
+```
+
+With timm main, NaFlexViT uses AttentionFlex by default. ViT, DeiT and EVA
+keep their original attention layers unless you specify a backend or
+`attn_layer='flex'`. Use `attn_layer='legacy'` to keep the original layers.
+On timm 1.0.32, `'auto'`, `'eager'` and `'sdpa'` use the original layers.
+
+For padded NaFlex batches, `'flex'` builds a block mask on GPU (PyTorch 2.6+).
+`'varlen'` packs valid tokens on CUDA with fp16 or bf16 (PyTorch 2.11+) and
+restores the padded layout for outputs and intermediate features. Both use
+dense SDPA on CPU and require zero attention dropout. Packed attention also
+requires zero drop path. A caller-supplied `attn_mask` overrides automatic
+padding handling and must match the sequence after patch selection.
 
 ## Training And Eval Apps
 
@@ -235,7 +264,7 @@ Native apps currently include:
 - The remaining ~80 timm families. Each one needs the same wiring: encoder class + `WeightLayout` + builder + `register_family(...)`.
 - Many advanced application scripts from timm/OpenCLIP are not ported yet. Classification and SSL task apps are the active native paths.
 - Standalone hub story. timme reuses `timm.models._registry` for pretrained_cfg metadata and `timm.models._builder.load_pretrained` for downloads, so it depends on timm's hub integration today.
-- Standalone layer primitives. `timme.layers` is a placeholder; blocks/norms/activations/attention pools are imported from `timm.layers`.
+- Most layer primitives still come from `timm.layers`. The local `timme.layers` package is reserved for shared primitives.
 
 ## Roadmap
 

@@ -14,6 +14,7 @@ src/timme/
 ├── models/                    # per-family encoders + factory + registry
 │   ├── __init__.py            # imports each family (triggers registration), exports configs
 │   ├── _factory.py            # _FamilyEntry, register_family, create_model, create_encoder
+│   ├── _attention.py          # shared transformer backend selection and switching
 │   ├── resnet.py              # ResNetCfg + ResNet + RESNET_CFGS + builders
 │   ├── vision_transformer.py  # VisionTransformerCfg + VisionTransformer + VIT_CFGS + builders
 │   ├── convnext.py            # ConvNeXtCfg + ConvNeXt + CONVNEXT_CFGS + builders

@@ -35,6 +35,21 @@ class ImageClassifier(nn.Module):
         )
         self.encoder = encoder
         self.head = head
+        if hasattr(encoder, 'attn_backend'):
+            self._sync_attn_pool()
+
+    def _sync_attn_pool(self) -> None:
+        pool = getattr(self.head, 'attn_pool', None)
+        if hasattr(pool, 'fused_attn'):
+            pool.fused_attn = self.encoder.attn_backend != 'eager'
+
+    @torch.jit.ignore
+    def set_attn_backend(self, backend: Optional[str] = None) -> None:
+        """Switch encoder attention and keep the head's dense attention pool in sync."""
+        if not hasattr(self.encoder, 'set_attn_backend'):
+            raise ValueError(f'{type(self.encoder).__name__} does not support attention backend switching.')
+        self.encoder.set_attn_backend(backend)
+        self._sync_attn_pool()
 
     @property
     def num_classes(self) -> int:

@@ -140,3 +140,74 @@ def test_naflexvit_classifier_padded_matches_timm(name):
     batch, _ = _naflex_batch(num_pad=5)
     with torch.no_grad():
         torch.testing.assert_close(model(batch), tm(batch))
+
+
+@pytest.mark.skipif(not hasattr(timm.layers, 'AttentionFlex'), reason='Requires timm AttentionFlex')
+@pytest.mark.parametrize('backend', ['flex', 'varlen'])
+@pytest.mark.parametrize('device', ['cpu', 'cuda'])
+@pytest.mark.parametrize('rope_type', ['axial', 'mixed'])
+def test_naflexvit_padded_attention(backend: str, device: str, rope_type: str) -> None:
+    """Padded inputs, prefix tokens, checkpointing and intermediate taps share one layout."""
+    from timm.layers.attention_flex import has_flex, has_varlen
+
+    if device == 'cuda' and not torch.cuda.is_available():
+        pytest.skip('CUDA unavailable')
+    if not (has_varlen if backend == 'varlen' else has_flex):
+        pytest.skip(f'{backend} unavailable')
+    model = timme.create_model(
+        'naflexvit_base_patch16_map', num_classes=7, rope_type=rope_type,
+        attn_backend='sdpa', **_SMALL,
+    ).to(device)
+    model.set_grad_checkpointing()
+    batch, _ = _naflex_batch(num_pad=3)
+    batch = {k: v.to(device) for k, v in batch.items()}
+    half = device == 'cuda' and backend == 'varlen'
+    with torch.autocast(device, dtype=torch.bfloat16, enabled=half):
+        with torch.no_grad():
+            ref = model.forward_intermediates(batch, output_fmt='NLC', output_dict=True, norm=True)
+            scores = model(batch)
+        model.set_attn_backend(backend)
+        out = model.forward_intermediates(batch, output_fmt='NLC', output_dict=True, norm=True)
+        logits = model(batch)
+    valid = out['patch_valid']
+    torch.testing.assert_close(valid, batch['patch_valid'])
+    atol = 0.05 if half else 1e-4
+    for actual, expected in zip(out['image_intermediates'], ref['image_intermediates']):
+        torch.testing.assert_close(actual[valid], expected[valid], atol=atol, rtol=0)
+    torch.testing.assert_close(logits, scores, atol=atol, rtol=0)
+    if half:
+        assert not out['image_features'][:, model.encoder.num_prefix_tokens:][~valid].count_nonzero()
+    logits.sum().backward()
+    grad = model.encoder.embeds.proj.weight.grad
+    assert grad is not None and grad.isfinite().all() and grad.count_nonzero()
+
+
+def test_naflexvit_disable_pretrained_pool(tmp_path) -> None:
+    name = 'naflexvit_base_patch16_map'
+    ref = timm.create_model(name, **_SMALL).eval()
+    path = tmp_path / 'map.pth'
+    torch.save(ref.state_dict(), path)
+    model = timme.create_model(
+        name, **_SMALL, pretrained=True, pretrained_cfg_overlay=dict(file=str(path)), global_pool='', num_classes=0,
+    ).eval()
+    assert not hasattr(model.head, 'attn_pool')
+    x = torch.randn(2, 3, 64, 64)
+    with torch.no_grad():
+        torch.testing.assert_close(model(x), ref.forward_features(x))
+
+
+@pytest.mark.skipif(not hasattr(timm.layers, 'AttentionFlex'), reason='Requires timm linear patch adaptation')
+@pytest.mark.parametrize('channels_last', [False, True])
+@pytest.mark.parametrize('encoder_only', [False, True])
+def test_naflexvit_pretrained_linear_channels(tmp_path, channels_last: bool, encoder_only: bool) -> None:
+    name = 'naflexvit_base_patch16_map'
+    kwargs = dict(_SMALL, patchify_channels_last=channels_last)
+    ref = timm.create_model(name, **kwargs)
+    path = tmp_path / 'rgb.pth'
+    torch.save(ref.state_dict(), path)
+    factory = timme.create_encoder if encoder_only else timme.create_model
+    model = factory(name, **kwargs, pretrained=True, pretrained_cfg_overlay=dict(file=str(path)), in_chans=1)
+    encoder = model if encoder_only else model.encoder
+    rgb = ref.embeds.proj.weight
+    expected = rgb.view(64, -1, 3).sum(-1) if channels_last else rgb.view(64, 3, -1).sum(1)
+    torch.testing.assert_close(encoder.embeds.proj.weight, expected)
