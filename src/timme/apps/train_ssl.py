@@ -228,7 +228,12 @@ def create_ssl_task(
             **task_kwargs,
         )
     elif ssl_method == 'simmim':
-        task = SimMIMTask(model, mask_ratio=cfg.ssl.simmim_mask_ratio, **task_kwargs)
+        task = SimMIMTask(
+            model,
+            mask_ratio=cfg.ssl.simmim_mask_ratio,
+            mask_patch_size=cfg.ssl.simmim_mask_patch_size,
+            **task_kwargs,
+        )
     elif ssl_method == 'ibot':
         if cfg.ema.model_ema_force_cpu:
             raise ValueError('The iBOT teacher must run on the training device.')
@@ -237,8 +242,11 @@ def create_ssl_task(
             out_dim=cfg.ssl.ibot_out_dim,
             hidden_dim=cfg.ssl.ibot_hidden_dim,
             teacher_temp=cfg.ssl.ibot_teacher_temp,
+            warmup_teacher_temp=cfg.ssl.ibot_warmup_teacher_temp,
+            warmup_teacher_temp_epochs=cfg.ssl.ibot_warmup_teacher_temp_epochs,
             student_temp=cfg.ssl.ibot_student_temp,
             teacher_momentum=cfg.ssl.ibot_teacher_momentum,
+            teacher_momentum_end=cfg.ssl.ibot_teacher_momentum_end,
             center_momentum=cfg.ssl.ibot_center_momentum,
             patch_weight=cfg.ssl.ibot_patch_weight,
             ema_dtype=resolve_ema_dtype(cfg.ema, device_env.model_dtype),
@@ -574,6 +582,8 @@ def train_ssl(cfg: TrainConfig) -> Optional[float]:
     try:
         for epoch in range(start_epoch, end_epoch):
             set_loader_epoch(loader_train, epoch)
+            if isinstance(task, IBOTTask):
+                task.set_epoch(epoch, num_epochs, updates_per_epoch)
 
             # Train one epoch
             # Note: SSL tasks ignore targets
