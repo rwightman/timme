@@ -339,7 +339,8 @@ timm pretrained weights:
 | PP-LCNetV2   | `lcnetv2_small/base/large`                                              |
 | iFormer      | `iformer_t/s/m/l/l2/h`, distilled `iformer_*_distilled`                 |
 
-9 canonical heads cover the head-side variability (5 spatial for CNNs, 4 token for transformers). See [ARCHITECTURE.md](ARCHITECTURE.md).
+See the [architecture guide](ARCHITECTURE.md) for how encoders, heads and training tasks fit together,
+how checkpoints load, and how to add a model.
 
 Native apps currently include:
 
