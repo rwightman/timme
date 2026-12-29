@@ -6,8 +6,6 @@ from typing import Callable, Dict, Union
 import torch
 import torch.nn as nn
 
-from timm import layers
-
 
 def filter_mask_token(
         filter_fn: Callable,
@@ -16,9 +14,6 @@ def filter_mask_token(
         **kwargs,
 ) -> Dict[str, torch.Tensor]:
     """Preserve optional mask tokens across timm's family-specific checkpoint conversions."""
-    if hasattr(layers, 'apply_patch_mask'):
-        return filter_fn(state_dict, model, **kwargs)
-
     embeddings = getattr(model, 'embeds', model)
     key = 'mask_token' if embeddings is model else 'embeds.mask_token'
     token = embeddings.mask_token
