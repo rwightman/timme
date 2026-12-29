@@ -1,0 +1,30 @@
+# ViT-B/16, each 32px mask cell covers four encoder patches.
+device:
+  amp: true
+  amp_dtype: bfloat16
+model:
+  model: vit_base_patch16_224
+  img_size: 224
+loader:
+  batch_size: 128
+  workers: 10
+  pin_mem: true
+augment:
+  train_interpolation: bicubic
+  scale: [0.67, 1.0]
+  color_jitter: 0.0
+ssl:
+  ssl_method: simmim
+  simmim_mask_ratio: 0.6
+  simmim_mask_patch_size: 32
+optimizer:
+  opt: adamw
+  lr: 0.0001
+  opt_betas: [0.9, 0.999]
+  weight_decay: 0.05
+  clip_grad: 5.0
+scheduler:
+  sched: cosine
+  epochs: 790
+  warmup_epochs: 10
+  warmup_lr: 0.0000005

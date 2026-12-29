@@ -1,0 +1,33 @@
+# ViT-L/16, 49 visible patches per 224px crop.
+device:
+  amp: true
+  amp_dtype: bfloat16
+model:
+  model: vit_large_patch16_224
+  img_size: 224
+loader:
+  batch_size: 64
+  workers: 10
+  pin_mem: true
+augment:
+  train_interpolation: bicubic
+  scale: [0.2, 1.0]
+  color_jitter: 0.0
+ssl:
+  ssl_method: mae
+  mae_mask_ratio: 0.75
+  mae_decoder_dim: 512
+  mae_decoder_depth: 8
+  mae_decoder_heads: 16
+  mae_norm_pix_loss: true
+optimizer:
+  opt: adamw
+  lr: null
+  lr_base: 0.00015
+  lr_base_scale: linear
+  opt_betas: [0.9, 0.95]
+  weight_decay: 0.05
+scheduler:
+  sched: cosine
+  epochs: 760
+  warmup_epochs: 40

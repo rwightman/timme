@@ -1,0 +1,44 @@
+# ViT-S/16, two global crops and ten local crops, shared image and patch head.
+device:
+  amp: true
+  amp_dtype: bfloat16
+model:
+  model: vit_small_patch16_224
+  img_size: 224
+  model_kwargs:
+    dynamic_img_size: true
+loader:
+  batch_size: 64
+  workers: 10
+  pin_mem: true
+augment:
+  train_interpolation: bicubic
+  color_jitter: 0.4
+  grayscale_prob: 0.2
+ssl:
+  ssl_method: ibot
+  num_views: 2
+  num_local_views: 10
+  local_crop_size: 96
+  global_crop_scale: [0.25, 1.0]
+  local_crop_scale: [0.05, 0.25]
+  ibot_mask_ratio: [0.1, 0.5]
+  ibot_mask_probability: 0.5
+  ibot_out_dim: 8192
+  ibot_warmup_teacher_temp: 0.04
+  ibot_warmup_teacher_temp_epochs: 30
+  ibot_teacher_temp: 0.07
+  ibot_teacher_momentum: 0.996
+  ibot_teacher_momentum_end: 1.0
+optimizer:
+  opt: adamw
+  lr: null
+  lr_base: 0.0005
+  lr_base_scale: linear
+  weight_decay: 0.04
+  clip_grad: 3.0
+scheduler:
+  sched: cosine
+  epochs: 790
+  warmup_epochs: 10
+  min_lr: 0.000001

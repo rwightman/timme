@@ -131,8 +131,7 @@ timme-train-cls \
 Self-supervised training is encoder-native: `timme-train-ssl` builds a bare
 `timme.create_encoder(...)` via `create_train_model(..., target='encoder')`.
 The SSL tasks train representations directly, without a classifier wrapper/head.
-See the [ViT-L training recipes](configs/ssl/README.md) for multi-crop LeJEPA
-and causal NEPA with RoPE, QK normalization and LayerScale.
+See the [SSL training recipes](configs/ssl/README.md) for LeJEPA, NEPA, MAE, SimMIM and iBOT.
 
 ```bash
 # NEPA
@@ -191,13 +190,17 @@ timme-train-ssl --data.path /data/imagenet --model.model vit_tiny_patch16_224 --
   `ssl.mae_decoder_dim`, `ssl.mae_decoder_depth`, `ssl.mae_decoder_heads` and `ssl.mae_norm_pix_loss`.
 - **SimMIM** replaces random patch embeddings with a learned token. A linear layer
   predicts pixels with L1 loss on masked patches. The default `ssl.simmim_mask_ratio` is 0.6.
+  Set `--ssl.simmim_mask_patch_size 32` for 32px cells, or omit it to mask individual encoder
+  patches. The cell size must be a multiple of the patch size and divide both image dimensions.
 - **iBOT** matches image predictions across views and patch predictions at masked
   positions in the same view. The student receives two or more global crops and optional
   local crops. The EMA teacher receives unmasked global crops. Use `ssl.ibot_mask_ratio`
   for the block mask range and `ssl.ibot_mask_probability` for the fraction of global
-  crops masked. `ssl.ibot_teacher_momentum` controls the built-in teacher. Checkpoints
-  include its weights and the image and patch centers. Standalone training loops should
-  call `task.update_ema()` after each optimizer step.
+  crops masked. The [iBOT recipe](configs/ssl/ibot_vit_small_patch16.yaml) enables temperature
+  warmup and cosine teacher momentum. Checkpoints include the teacher and both centers.
+  Standalone loops using schedules call `task.set_epoch(epoch, num_epochs, updates_per_epoch)`
+  before each epoch and `task.update_ema(step=global_step)` after each optimizer update,
+  starting at step 1. With fixed momentum, `task.update_ema()` suffices.
 
 These tasks accept fixed-grid image batches with square patches, including NaFlexViT
 on ordinary images. Leave `naflex_loader` disabled. The app enables `mask_token` for
@@ -252,8 +255,8 @@ If the model samples dropout internally, use
 to recover the final features and `keep_indices`. With `patch_valid`, NaFlex also accepts
 `-1` for empty slots and returns aligned validity and coordinates.
 
-When timm includes the MIM hooks (`feat/mim-mask-hooks`), timme reuses them and
-enables the corresponding parity tests. Stock main and 1.0.32 use local masking helpers.
+timme uses local masking helpers on all timm versions while the upstream API evolves.
+Installing timm's `feat/mim-mask-hooks` branch also enables the encoder parity tests.
 
 ### Evaluate checkpoints
 
