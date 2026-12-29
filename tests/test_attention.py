@@ -57,6 +57,48 @@ def test_attention_pool_switch(name: str) -> None:
     assert not model.head.attn_pool.fused_attn
 
 
+@pytest.mark.parametrize('name,kwargs', [
+    ('qwen3_vit_88m', dict(pos_embed_grid_size=4)),
+    ('deepseek_vit_412m', {}),
+    ('gemma4_vit_167m', dict(head_dim=16, intermediate_size=128, position_embedding_size=16)),
+])
+@torch.no_grad()
+def test_tower_attention_backends(name: str, kwargs: dict) -> None:
+    kwargs = dict(_SMALL, patch_size=16, **kwargs)
+    ref = timm.create_model(name, **kwargs).eval()
+    model = timme.create_model(name, attn_backend='eager', **kwargs).eval()
+    encoder = timme.create_encoder(name, output_pool='', attn_backend='eager', **kwargs).eval()
+    encoder.load_state_dict(ref.encoder.state_dict())
+    model.encoder.load_state_dict(ref.encoder.state_dict())
+    assert type(encoder.cfg).from_json(encoder.cfg.to_json()) == encoder.cfg
+
+    x = torch.randn(2, 3, 96, 96)
+    for block in ref.encoder.blocks:
+        block.attn.fused_attn = False
+    expected = ref.forward_features(x).flatten(1, -2)
+    for enc in (encoder, model.encoder):
+        assert all(not block.attn.fused_attn for block in enc.blocks)
+        torch.testing.assert_close(enc(x), expected)
+
+    model.set_attn_backend('sdpa')
+    assert all(block.attn.fused_attn for block in model.encoder.blocks)
+    torch.testing.assert_close(model.forward_features(x), expected, atol=2e-5, rtol=1e-4)
+    if not _HAS_FLEX:
+        with pytest.raises(ValueError, match='AttentionFlex'):
+            encoder.set_attn_backend('flex')
+    if hasattr(ref.encoder, 'set_attn_backend'):
+        from timm.layers.attention_flex import has_flex
+
+        if has_flex:
+            encoder.set_attn_backend('flex')
+            assert all(block.attn.attn_backend == 'flex' for block in encoder.blocks)
+            torch.testing.assert_close(encoder(x), expected, atol=2e-5, rtol=1e-4)
+    with pytest.raises(ValueError, match='varlen'):
+        model.set_attn_backend('varlen')
+    with pytest.raises(ValueError, match='varlen'):
+        timme.create_encoder(name, attn_backend='varlen', **kwargs)
+
+
 @pytest.mark.parametrize('name', [_VIT, _EVA])
 def test_attention_backend_validation(name: str) -> None:
     with pytest.raises(ValueError, match='NaFlexVit'):

@@ -46,10 +46,10 @@ from ..arch import (
     ArchTraits,
     ConfigMixin,
     ImageClassifier,
-    ImageEncoder,
     WeightLayout,
 )
 from ..heads import TokenLinearHead
+from ._attention import AttentionEncoder, block_attn_kwargs
 
 
 # ======================================================================
@@ -93,6 +93,7 @@ class DeepseekVitCfg(ConfigMixin):
     proj_drop_rate: float = 0.0
     attn_drop_rate: float = 0.0
     drop_path_rate: float = 0.0
+    attn_backend: Optional[str] = None
 
     def __post_init__(self):
         if isinstance(self.img_size, list):
@@ -111,7 +112,7 @@ def _init_weights_deepseek(module: nn.Module) -> None:
 # ======================================================================
 
 
-class DeepseekVit(ImageEncoder):
+class DeepseekVit(AttentionEncoder):
     """DeepSeek-V4 / V4.1 vision encoder.
 
     Owns: patch_embed (Conv2d, NHWC out), rope (axial 2D RoPE), blocks (pre-norm
@@ -186,6 +187,7 @@ class DeepseekVit(ImageEncoder):
             **dd,
         )
 
+        attn_kwargs = block_attn_kwargs(DeepseekVitBlock, cfg.attn_backend)
         dpr = calculate_drop_path_rates(cfg.drop_path_rate, cfg.depth)
         self.blocks = nn.ModuleList([
             DeepseekVitBlock(
@@ -196,10 +198,13 @@ class DeepseekVit(ImageEncoder):
                 attn_drop=cfg.attn_drop_rate,
                 drop_path=dpr[i],
                 norm_layer=norm_layer,
+                **attn_kwargs,
                 **dd,
             )
             for i in range(cfg.depth)
         ])
+        if cfg.attn_backend is not None:
+            self.set_attn_backend(cfg.attn_backend)
         self.norm = norm_layer(cfg.embed_dim, **dd)
 
         if cfg.output_pool == 'align':
