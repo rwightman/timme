@@ -1,6 +1,7 @@
-"""Attention selection shared by ViT, DeiT, EVA and NaFlexViT."""
+"""Attention selection shared by transformer encoders."""
 
-from typing import Callable, Optional, Union
+from inspect import signature
+from typing import Callable, Dict, Optional, Type, Union
 
 import torch
 
@@ -22,6 +23,15 @@ def resolve_backend(backend: Optional[str], *, naflex: bool = False) -> str:
     if backend in (None, '', 'auto'):
         return 'sdpa' if layers.use_fused_attn() else 'eager'
     raise ValueError(f"attn_backend={backend!r} requires timm with AttentionFlex support.")
+
+
+def block_attn_kwargs(block: Type[torch.nn.Module], backend: Optional[str]) -> Dict[str, str]:
+    """Let timm blocks select their attention implementation at construction when supported."""
+    if backend is None:
+        return {}
+    backend = resolve_backend(backend)
+    # Some timm blocks gained this argument after AttentionFlex landed. Older blocks use fused_attn.
+    return dict(attn_backend=backend) if 'attn_backend' in signature(block).parameters else {}
 
 
 def resolve_attention(

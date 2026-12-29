@@ -65,9 +65,10 @@ model = timme.create_model('resnet50.a1_in1k', pretrained=True, in_chans=1)
 
 ### Attention backends
 
-ViT, DeiT, EVA and NaFlexViT accept `attn_backend` through both factories and
-the training apps' `model.model_kwargs`. The classifier setter also switches
-the dense attention pool in the head.
+ViT, DeiT, EVA, NaFlexViT and the Qwen3, DeepSeek and Gemma4 vision towers
+accept `attn_backend` through both factories and the training apps'
+`model.model_kwargs`. The classifier setter also switches the dense attention
+pool in the head when present.
 
 ```python
 encoder = timme.create_encoder('vit_tiny_patch16_224', attn_backend='sdpa')
@@ -79,6 +80,10 @@ With timm main, NaFlexViT uses AttentionFlex by default. ViT, DeiT and EVA
 keep their original attention layers unless you specify a backend or
 `attn_layer='flex'`. Use `attn_layer='legacy'` to keep the original layers.
 On timm 1.0.32, `'auto'`, `'eager'` and `'sdpa'` use the original layers.
+
+On current timm main, an explicit backend selects AttentionFlex for Qwen3 and
+DeepSeek. Gemma4 keeps its own attention layer. All three towers use SDPA for
+dense inputs with `'flex'` and reject packed `'varlen'` attention.
 
 For padded NaFlex batches, `'flex'` builds a block mask on GPU (PyTorch 2.6+).
 `'varlen'` packs valid tokens on CUDA with fp16 or bf16 (PyTorch 2.11+) and

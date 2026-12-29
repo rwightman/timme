@@ -48,10 +48,10 @@ from ..arch import (
     ArchTraits,
     ConfigMixin,
     ImageClassifier,
-    ImageEncoder,
     WeightLayout,
 )
 from ..heads import TokenLinearHead
+from ._attention import AttentionEncoder, block_attn_kwargs
 
 
 # ======================================================================
@@ -104,6 +104,7 @@ class Gemma4VitCfg(ConfigMixin):
     # Layer types / init
     act_layer: Optional[str] = None  # None -> GELU(tanh), Gemma4's default
     weight_init: str = ''
+    attn_backend: Optional[str] = None
 
     def __post_init__(self):
         if isinstance(self.patch_size, list):
@@ -123,7 +124,7 @@ def _resolve_act_layer(cfg: Gemma4VitCfg) -> Callable:
 # ======================================================================
 
 
-class Gemma4Vit(ImageEncoder):
+class Gemma4Vit(AttentionEncoder):
     """Gemma4 vision encoder.
 
     Owns: patch_embed (Linear proj + 2D pos table), rotary_emb (2D RoPE),
@@ -189,6 +190,7 @@ class Gemma4Vit(ImageEncoder):
         )
 
         # Transformer blocks.
+        attn_kwargs = block_attn_kwargs(Gemma4Block, cfg.attn_backend)
         dpr = calculate_drop_path_rates(cfg.drop_path_rate, cfg.depth)
         self.blocks = nn.ModuleList([
             Gemma4Block(
@@ -203,10 +205,13 @@ class Gemma4Vit(ImageEncoder):
                 drop_path=dpr[i],
                 act_layer=act_layer,
                 use_clipped_linears=cfg.use_clipped_linears,
+                **attn_kwargs,
                 **dd,
             )
             for i in range(cfg.depth)
         ])
+        if cfg.attn_backend is not None:
+            self.set_attn_backend(cfg.attn_backend)
 
         # Spatial soft-token pooler (no learnable params).
         self.pooler = Gemma4VisionPooler(
