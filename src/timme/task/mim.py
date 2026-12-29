@@ -64,6 +64,7 @@ class _ReconstructionModule(nn.Module):
             mask_ratio: float,
             norm_pix_loss: bool,
             decoder_cfg: Optional[dict] = None,
+            mask_patch_size: Optional[int] = None,
     ) -> None:
         super().__init__()
         if not 0 < mask_ratio < 1:
@@ -73,6 +74,9 @@ class _ReconstructionModule(nn.Module):
         self.norm_pix_loss = norm_pix_loss
         self.mae = decoder_cfg is not None
         self.patch_size = mim_patch_size(model, replace=not self.mae)
+        self.mask_patch_size = self.patch_size if mask_patch_size is None else mask_patch_size
+        if self.mask_patch_size <= 0 or self.mask_patch_size % self.patch_size:
+            raise ValueError(f'mask_patch_size must be a positive multiple of patch size ({self.patch_size}).')
         pixels = model.in_chans * self.patch_size ** 2
         if self.mae:
             self.decoder = _MAEDecoder(model.embed_dim, pixels, **decoder_cfg)
@@ -82,16 +86,21 @@ class _ReconstructionModule(nn.Module):
 
     def forward(self, images: torch.Tensor) -> Dict[str, torch.Tensor]:
         batch, _, h, w = images.shape
-        height, width = h // self.patch_size, w // self.patch_size
+        height, width = h // self.mask_patch_size, w // self.mask_patch_size
         count = height * width
-        if count < 2 or h % self.patch_size or w % self.patch_size:
-            raise ValueError('MIM requires an image grid of at least two complete patches.')
+        if count < 2 or h % self.mask_patch_size or w % self.mask_patch_size:
+            raise ValueError('MIM requires at least two complete patches on the mask grid with no partial edges.')
         keep = sample_keep_indices(batch, count, self.mask_ratio, device=images.device)
         mask = torch.ones(batch, count, dtype=torch.bool, device=images.device).scatter_(1, keep, False)
         if self.mae:
             tokens = self.model(images, keep_indices=keep)
             pred = self.decoder(tokens, keep, height, width)
         else:
+            # Sample coarse SimMIM cells once, then expand each to its square of encoder patches.
+            scale = self.mask_patch_size // self.patch_size
+            if scale > 1:
+                mask = mask.view(batch, height, width)
+                mask = mask.repeat_interleave(scale, 1).repeat_interleave(scale, 2).flatten(1)
             tokens = self.model(images, patch_mask=mask)
             pred = self.decoder(tokens[:, self.model.num_prefix_tokens:])
 
@@ -133,8 +142,23 @@ class MAETask(_ReconstructionTask):
 
 
 class SimMIMTask(_ReconstructionTask):
-    """Replace random patch embeddings and regress masked pixels with a linear head and L1 loss."""
+    """Regress masked pixels with a linear head and L1 loss.
 
-    def __init__(self, model: ImageEncoder, mask_ratio: float = 0.6, **kwargs) -> None:
+    mask_patch_size is the side length of a mask cell in pixels. Omit it to mask individual encoder patches.
+    """
+
+    def __init__(
+            self,
+            model: ImageEncoder,
+            mask_ratio: float = 0.6,
+            mask_patch_size: Optional[int] = None,
+            **kwargs,
+    ) -> None:
         super().__init__(**kwargs)
-        self.trainable_module = _ReconstructionModule(model, mask_ratio, norm_pix_loss=False)
+        self.trainable_module = _ReconstructionModule(
+            model, mask_ratio, norm_pix_loss=False, mask_patch_size=mask_patch_size,
+        )
+        # Fresh encoders have a zero token. Keep learned tokens when continuing pretraining.
+        token = getattr(model, 'embeds', model).mask_token
+        if not token.is_meta and not token.detach().count_nonzero():
+            nn.init.trunc_normal_(token, std=0.02)

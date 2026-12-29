@@ -337,14 +337,18 @@ class SSLConfig:
     mae_decoder_heads: int = 8
     mae_norm_pix_loss: bool = True
     simmim_mask_ratio: float = 0.6
+    simmim_mask_patch_size: Optional[int] = None  # Mask cell side in pixels, None uses the encoder patch size
     # iBOT image and patch distillation
     ibot_mask_ratio: Tuple[float, float] = (0.1, 0.5)
     ibot_mask_probability: float = 0.5
     ibot_out_dim: int = 2048
     ibot_hidden_dim: int = 2048
     ibot_teacher_temp: float = 0.04
+    ibot_warmup_teacher_temp: float = 0.04
+    ibot_warmup_teacher_temp_epochs: int = 0
     ibot_student_temp: float = 0.1
     ibot_teacher_momentum: float = 0.996
+    ibot_teacher_momentum_end: Optional[float] = None  # Cosine schedule when set
     ibot_center_momentum: float = 0.9
     ibot_patch_weight: float = 1.0
     # SSL evaluation (feature-based: knn, retrieval, prototype, etc.)

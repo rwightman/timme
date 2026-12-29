@@ -65,9 +65,34 @@ def test_masked_reconstruction(model_name: str, patch: int, mae: bool) -> None:
     assert unwrap_encoder_state_dict(task.get_checkpoint_state()['state_dict']).keys() == encoder.state_dict().keys()
 
 
-def _ibot() -> IBOTTask:
+@pytest.mark.parametrize(('patch', 'cell'), [(16, 32), (16, 16), (8, 16), (8, 8)])
+def test_simmim_mask_grid(patch: int, cell: int) -> None:
+    size = (64, 96)
+    encoder = _encoder(img_size=size, patch_size=patch, mask_token=True)
+    assert not encoder.mask_token.count_nonzero()
+    task = SimMIMTask(encoder, mask_patch_size=cell, mask_ratio=0.5)
+    assert encoder.mask_token.count_nonzero()
+    images = torch.randn(2, 3, *size)
+    result = task(images)
+    mask = result['patch_mask']
+    scale = cell // patch
+    blocks = mask.view(2, size[0] // cell, scale, size[1] // cell, scale)
+    assert torch.equal(blocks, blocks[:, :, :1, :, :1].expand_as(blocks))
+    assert mask.sum(1).tolist() == [mask.shape[1] // 2] * 2
+    torch.testing.assert_close(result['loss'], F.l1_loss(result['output'][mask], patchify(images, patch)[mask]))
+
+
+def test_simmim_preserves_learned_token() -> None:
+    encoder = _encoder(mask_token=True)
+    token = torch.randn_like(encoder.mask_token)
+    encoder.load_state_dict({'mask_token': token}, strict=False)
+    SimMIMTask(encoder)
+    torch.testing.assert_close(encoder.mask_token, token)
+
+
+def _ibot(**kwargs) -> IBOTTask:
     encoder = _encoder(img_size=32, dynamic_img_size=True, mask_token=True)
-    return IBOTTask(encoder, hidden_dim=32, out_dim=16, teacher_momentum=0.8)
+    return IBOTTask(encoder, hidden_dim=32, out_dim=16, teacher_momentum=0.8, **kwargs)
 
 
 def _views() -> dict:
@@ -117,7 +142,7 @@ def test_ibot_momentum_and_resume() -> None:
     before = task.trainable_module_ema.module.prototypes.weight.clone()
     task(views)['loss'].backward()
     optimizer.step()
-    task.update_ema(step=2)
+    task.update_ema(step=1)
     after = task.trainable_module_ema.module.prototypes.weight
     torch.testing.assert_close(after, before.lerp(task.trainable_module.prototypes.weight, 0.2))
     assert not torch.equal(after, before)
@@ -131,6 +156,26 @@ def test_ibot_momentum_and_resume() -> None:
     assert other.get_eval_task(False).model is other.trainable_module.model
 
 
+def test_ibot_teacher_schedule() -> None:
+    kwargs = dict(teacher_temp=0.07, warmup_teacher_temp_epochs=3, teacher_momentum_end=1.)
+    task = _ibot(**kwargs)
+    for epoch, temp in enumerate((0.04, 0.055, 0.07, 0.07)):
+        task.set_epoch(epoch, num_epochs=4, updates_per_epoch=2)
+        assert task.teacher_temp == pytest.approx(temp)
+
+    # Global optimizer steps determine the cosine phase, even when starting mid-schedule.
+    resumed = _ibot(**kwargs)
+    resumed.set_epoch(2, num_epochs=4, updates_per_epoch=2)
+    task.update_ema(step=1)
+    assert task.trainable_module_ema.decay == 0.8
+    task.update_ema(step=5)
+    resumed.update_ema(step=5)
+    assert 0.9 < task.trainable_module_ema.decay < 1.
+    assert resumed.trainable_module_ema.decay == task.trainable_module_ema.decay
+    task.update_ema(step=8)
+    assert task.trainable_module_ema.decay == 1.
+
+
 def test_mim_invalid_configuration() -> None:
     with pytest.raises(ValueError, match='mask_token=True'):
         SimMIMTask(_encoder())
@@ -140,3 +185,10 @@ def test_mim_invalid_configuration() -> None:
         MAETask(_encoder(), mask_ratio=1.)
     with pytest.raises(ValueError, match='complete patches'):
         MAETask(_encoder())(torch.randn(1, 3, 31, 32))
+    encoder = _encoder(mask_token=True)
+    for cell in (0, 8, 24):
+        with pytest.raises(ValueError, match='mask_patch_size'):
+            SimMIMTask(encoder, mask_patch_size=cell)
+    for size in ((32, 32), (64, 80)):
+        with pytest.raises(ValueError, match='complete patches'):
+            SimMIMTask(encoder, mask_patch_size=32)(torch.randn(1, 3, *size))

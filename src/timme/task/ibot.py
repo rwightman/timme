@@ -1,5 +1,6 @@
 """iBOT self-distillation with a shared image and patch projection head."""
 
+import math
 from typing import Any, Dict, Optional, Tuple
 
 import torch
@@ -55,8 +56,9 @@ class _IBOTModule(nn.Module):
 class IBOTTask(TrainingTask):
     """Distill across crops for images and within each global crop for masked patches.
 
-    The training loop calls update_ema after optimizer steps. Standalone callers
-    should do the same. The teacher sees only unmasked global views.
+    The teacher sees only unmasked global views. For scheduled training, call
+    set_epoch before each epoch and update_ema with the one-based global optimizer
+    step after each update. Standalone callers can use update_ema() for fixed momentum.
     """
 
     def __init__(
@@ -71,22 +73,57 @@ class IBOTTask(TrainingTask):
             patch_weight: float = 1.,
             ema_dtype: Optional[torch.dtype] = None,
             seed: int = 0,
+            warmup_teacher_temp: float = 0.04,
+            warmup_teacher_temp_epochs: int = 0,
+            teacher_momentum_end: Optional[float] = None,
             **kwargs,
     ) -> None:
         super().__init__(**kwargs)
         self.patch_size = mim_patch_size(model, replace=True)
-        if min(student_temp, teacher_temp) <= 0 or patch_weight < 0:
+        if min(student_temp, teacher_temp, warmup_teacher_temp) <= 0 or patch_weight < 0:
             raise ValueError('iBOT temperatures must be positive and patch_weight nonnegative.')
+        if warmup_teacher_temp_epochs < 0:
+            raise ValueError('iBOT temperature warmup epochs must be nonnegative.')
         if not (0 <= center_momentum < 1 and 0 <= teacher_momentum < 1):
             raise ValueError('iBOT momentum values must be in [0, 1).')
+        if teacher_momentum_end is not None and not teacher_momentum <= teacher_momentum_end <= 1:
+            raise ValueError('iBOT final momentum must be between the initial momentum and 1.')
         self.student_temp = student_temp
         self.teacher_temp = teacher_temp
+        self.teacher_temp_end = teacher_temp
+        self.warmup_teacher_temp = warmup_teacher_temp
+        self.warmup_teacher_temp_epochs = warmup_teacher_temp_epochs
+        self.teacher_momentum = teacher_momentum
+        self.teacher_momentum_end = teacher_momentum_end
+        self.total_steps = 0
         self.center_momentum = center_momentum
         self.patch_weight = patch_weight
         self.pool = 'token' if model.traits.has_cls_token else 'avg'
         self.trainable_module = _IBOTModule(model, hidden_dim, out_dim)
         self.setup_ema(decay=teacher_momentum, dtype=ema_dtype, stochastic_rounding_seed=seed).requires_grad_(False)
         self.register_buffer('centers', torch.zeros(2, out_dim, device=next(model.parameters()).device))
+
+    def set_epoch(self, epoch: int, num_epochs: int, updates_per_epoch: int) -> None:
+        """Set teacher temperature and the full momentum horizon, including on resume."""
+        self.total_steps = num_epochs * updates_per_epoch
+        if epoch < self.warmup_teacher_temp_epochs:
+            t = epoch / max(1, self.warmup_teacher_temp_epochs - 1)
+            self.teacher_temp = self.warmup_teacher_temp + t * (self.teacher_temp_end - self.warmup_teacher_temp)
+        else:
+            self.teacher_temp = self.teacher_temp_end
+
+    def update_ema(self, step: Optional[int] = None) -> None:
+        """Apply teacher momentum from the first optimizer update."""
+        if self.teacher_momentum_end is not None:
+            if not self.total_steps or step is None or step < 1:
+                raise ValueError('Scheduled iBOT momentum requires set_epoch and a positive optimizer step.')
+            t = min(1., (step - 1) / max(1, self.total_steps - 1))
+            weight = 0.5 * (1. - math.cos(math.pi * t))
+            self.trainable_module_ema.decay = self.teacher_momentum + weight * (
+                self.teacher_momentum_end - self.teacher_momentum
+            )
+        # ModelEmaV3 would otherwise copy the student on step one, discarding the initial teacher.
+        super().update_ema()
 
     def prepare_distributed(self, device_ids: Optional[list] = None, **ddp_kwargs) -> 'IBOTTask':
         super().prepare_distributed(device_ids=device_ids, **ddp_kwargs)
@@ -116,7 +153,7 @@ class IBOTTask(TrainingTask):
 
     @torch.no_grad()
     def _teacher_targets(self, views: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
-        teacher = self.trainable_module_ema.eval()
+        teacher = self.get_eval_model(ema=True).eval()
         images, patches = teacher(views.to(dtype=next(teacher.parameters()).dtype))
         images, patches = images.float(), patches.float()
         image_probs = ((images - self.centers[0]) / self.teacher_temp).softmax(dim=-1)
