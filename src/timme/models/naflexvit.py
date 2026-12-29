@@ -353,8 +353,7 @@ class NaFlexVit(AttentionEncoder):
             raise ValueError("attn_layer='flex' requires timm with AttentionFlex support.")
 
         # NaFlexEmbeds — patch + abs pos + class/reg tokens, dynamic-shape aware
-        embed_cls = _NaFlexEmbeds if hasattr(layers, 'apply_patch_mask') else _MaskedNaFlexEmbeds
-        self.embeds = embed_cls(
+        self.embeds = _MaskedNaFlexEmbeds(
             patch_size=cfg.patch_size,
             in_chans=cfg.in_chans,
             embed_dim=cfg.embed_dim,
