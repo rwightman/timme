@@ -21,6 +21,25 @@ def _load_train_checkpoint(checkpoint_path, weights_only=True):
     return torch.load(checkpoint_path, map_location='cpu', weights_only=weights_only)
 
 
+def _load_fsdp_optimizer(model: torch.nn.Module, optimizer: torch.optim.Optimizer, state: dict) -> None:
+    """Restore full optimizer state saved by FSDP2 (names) or a regular optimizer (parameter IDs)."""
+    from torch.distributed.checkpoint.state_dict import StateDictOptions, set_optimizer_state_dict
+
+    # DCP builds the destination from the fresh optimizer. Include scheduler metadata before loading.
+    names = {p: name for name, p in model.named_parameters()}
+    id_to_name = {}
+    for group, saved in zip(optimizer.param_groups, state['param_groups']):
+        if 'initial_lr' in saved:
+            group['initial_lr'] = saved['initial_lr']
+        if saved['params'] and isinstance(saved['params'][0], int):
+            param_names = [names[p] for p in group['params']]
+            id_to_name.update(zip(saved['params'], param_names))
+            saved['params'] = param_names
+    if id_to_name:
+        state['state'] = {id_to_name[key]: value for key, value in state['state'].items()}
+    set_optimizer_state_dict(model, optimizer, state, options=StateDictOptions(full_state_dict=True))
+
+
 def resume_task_checkpoint(
         task,
         checkpoint_path,
@@ -60,7 +79,10 @@ def resume_task_checkpoint(
             if optimizer is not None and 'optimizer' in checkpoint:
                 if log_info:
                     _logger.info('Restoring optimizer state from checkpoint...')
-                optimizer.load_state_dict(checkpoint['optimizer'])
+                if task.fsdp_enabled:
+                    _load_fsdp_optimizer(task.get_trainable_module(), optimizer, checkpoint['optimizer'])
+                else:
+                    optimizer.load_state_dict(checkpoint['optimizer'])
 
             if loss_scaler is not None and loss_scaler.state_dict_key in checkpoint:
                 if log_info:

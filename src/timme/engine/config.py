@@ -15,9 +15,12 @@ class DeviceConfig:
     device: str = 'cuda'
     amp: bool = False
     amp_dtype: str = 'float16'
+    amp_init_scale: Optional[float] = None  # initial loss scale for FP16 AMP
     model_dtype: Optional[str] = None
     channels_last: bool = False
     no_ddp_bb: bool = False
+    fsdp: bool = False  # FSDP2 instead of DDP
+    fsdp_dtype: Optional[str] = None  # 'bfloat16' for native mixed precision with float32 reductions
     synchronize_step: bool = False
     local_rank: int = 0
     device_modules: Optional[List[str]] = None
@@ -61,6 +64,8 @@ class ModelConfig:
     torchscript: bool = False
     torchcompile: Optional[str] = None
     torchcompile_mode: Optional[str] = None
+    torchcompile_dynamic: Optional[bool] = None
+    torchcompile_strategy: str = 'task'  # 'task' after DDP, 'model' or 'blocks' before DDP, FSDP2 always uses blocks
 
 
 @dataclass

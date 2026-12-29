@@ -5,7 +5,7 @@ A modern, modular training script for image classification with support for:
 - Single-label and multi-label classification with selectable losses and class weighting
 - Knowledge distillation (logit, feature, token)
 - Automatic mixed precision (AMP)
-- Distributed data parallel (DDP)
+- Distributed training (DDP or FSDP2)
 - Model EMA
 - Mixup/CutMix augmentation
 - Learning rate scheduling with warmup
@@ -63,7 +63,6 @@ from timme.task import (
     LogitDistillationTask,
     MultiLabelClassificationTask,
     TokenDistillationTask,
-    load_task_ema_checkpoint,
 )
 
 from timme.engine import (
@@ -78,17 +77,15 @@ from timme.engine import (
     create_train_model,
     create_train_loader,
     create_eval_loader,
-    create_train_optimizer,
+    prepare_training,
     create_train_scheduler,
     train_one_epoch,
     validate_with_task,
     setup_checkpoint_saver,
     resolve_end_epoch,
     resolve_resume_path,
-    resume_training,
     save_config,
     get_output_dir,
-    resolve_ema_dtype,
     get_model_num_classes,
     get_naflex_patch_size,
     is_multi_label,
@@ -311,69 +308,13 @@ def train_cls(cfg: TrainConfig) -> Optional[float]:
     # Create training task
     task = create_task(model, cfg, train_loss_fn, device_env)
 
-    # Setup task-internal EMA (must be before DDP)
-    ema_dtype = resolve_ema_dtype(cfg.ema, device_env.model_dtype)
-    if cfg.ema.model_ema:
-        ema_device = 'cpu' if cfg.ema.model_ema_force_cpu else None
-        task.setup_ema(
-            decay=cfg.ema.model_ema_decay,
-            warmup=cfg.ema.model_ema_warmup,
-            device=ema_device,
-            dtype=ema_dtype,
-            stochastic_rounding_seed=cfg.misc.seed,
-        )
-
-    # Create optimizer after task construction so task-owned parameters are included.
-    optimizer = create_train_optimizer(
-        task.get_trainable_module(),
-        cfg.optimizer,
-        device_env,
-        batch_size=batch_size_reference or cfg.loader.batch_size,
-        grad_accum_steps=cfg.model.grad_accum_steps,
-    )
-
-    # Resume task checkpoint before compile / DDP wrapping.
     resume_path = resolve_resume_path(cfg)
-    resume_epoch = None
-    if resume_path:
-        resume_epoch = resume_training(
-            task,
-            optimizer,
-            resume_path,
-            device_env,
-            no_resume_opt=cfg.model.no_resume_opt,
-        )
-        if cfg.ema.model_ema:
-            load_task_ema_checkpoint(task, resume_path)
-
-    # Prepare for distributed training
-    if device_env.distributed:
-        task.prepare_distributed(device_ids=[device_env.device], broadcast_buffers=not cfg.device.no_ddp_bb)
-
-    # Compile after DDP wrapping so Dynamo can see distributed wrapper boundaries.
-    if cfg.model.torchcompile:
-        if cfg.model.grad_checkpointing and device_env.distributed:
-            try:
-                from torch import _dynamo
-
-                _dynamo.config.optimize_ddp = False
-                if is_primary(device_env):
-                    _logger.info('Disabled DDP Dynamo optimizer for gradient checkpointing.')
-            except (ImportError, AttributeError):
-                pass
-        task.compile(
-            backend=cfg.model.torchcompile,
-            mode=cfg.model.torchcompile_mode,
-        )
-        if cfg.ema.model_ema:
-            task.compile_ema(
-                backend=cfg.model.torchcompile,
-                mode=cfg.model.torchcompile_mode,
-            )
+    optimizer, resume_epoch = prepare_training(
+        task, cfg, device_env, batch_size=batch_size_reference or cfg.loader.batch_size, resume_path=resume_path,
+    )
 
     # Setup output directory and checkpoint saver
     output_dir = None
-    saver = None
     eval_metric = resolve_eval_metric(cfg)
     decreasing_metric = eval_metric == 'loss'
 
@@ -385,21 +326,21 @@ def train_cls(cfg: TrainConfig) -> Optional[float]:
         ])
         output_dir = get_output_dir(cfg.misc.output, exp_name)
 
-        saver = setup_checkpoint_saver(
-            task,
-            optimizer,
-            cfg,
-            output_dir,
-            device_env,
-            decreasing_metric=decreasing_metric,
-            resume_path=resume_path,
-        )
-
         # Save config
         save_config(cfg, output_dir)
 
         # Setup wandb
         setup_wandb(cfg, exp_name, device_env)
+
+    saver = setup_checkpoint_saver(
+        task,
+        optimizer,
+        cfg,
+        output_dir,
+        device_env,
+        decreasing_metric=decreasing_metric,
+        resume_path=resume_path,
+    )
 
     # Create scheduler
     updates_per_epoch = (len(loader_train) + cfg.model.grad_accum_steps - 1) // cfg.model.grad_accum_steps
@@ -468,8 +409,8 @@ def train_cls(cfg: TrainConfig) -> Optional[float]:
             eval_metrics = None
             if loader_eval is not None:
                 # Use EvalTask-based validation
-                eval_task = task.get_eval_task(use_ema=False)
-                eval_metrics = validate_with_task(eval_task, loader_eval, device_env, cfg)
+                with task.evaluation(use_ema=False) as (eval_task, dtype):
+                    eval_metrics = validate_with_task(eval_task, loader_eval, device_env, cfg, model_dtype=dtype)
 
                 # EMA evaluation (if task has EMA enabled)
                 if task.has_ema() and not cfg.ema.model_ema_force_cpu:
@@ -479,17 +420,15 @@ def train_cls(cfg: TrainConfig) -> Optional[float]:
                             device_env.world_size,
                             cfg.device.dist_bn == 'reduce',
                         )
-                    # Get eval task with EMA weights
-                    ema_eval_task = task.get_eval_task(use_ema=True)
-                    ema_eval_metrics = validate_with_task(
-                        ema_eval_task,
-                        loader_eval,
-                        device_env,
-                        cfg,
-                        log_suffix=' (EMA)',
-                        model_dtype=ema_dtype,
-                    )
-                    eval_metrics = ema_eval_metrics
+                    with task.evaluation(use_ema=True) as (ema_eval_task, dtype):
+                        eval_metrics = validate_with_task(
+                            ema_eval_task,
+                            loader_eval,
+                            device_env,
+                            cfg,
+                            log_suffix=' (EMA)',
+                            model_dtype=dtype,
+                        )
 
             # Update summary
             if output_dir is not None:

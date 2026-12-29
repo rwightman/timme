@@ -82,6 +82,12 @@ def setup_device(cfg: DeviceConfig, seed: int = 42) -> DeviceEnv:
         device_env = setup_device(cfg, seed=42)
         model = model.to(device_env.device, dtype=device_env.model_dtype)
     """
+    if cfg.fsdp_dtype is not None:
+        if not cfg.fsdp or cfg.fsdp_dtype != 'bfloat16':
+            raise ValueError("device.fsdp_dtype requires device.fsdp and supports 'bfloat16'.")
+        if cfg.amp or cfg.model_dtype not in (None, 'float32'):
+            raise ValueError('Native FSDP2 mixed precision requires AMP off and float32 model storage.')
+
     # Import custom device modules if specified
     if cfg.device_modules:
         for module in cfg.device_modules:
@@ -149,6 +155,8 @@ def setup_device(cfg: DeviceConfig, seed: int = 42) -> DeviceEnv:
         # Loss scaler only needed for float16, not bfloat16
         if device.type in ('cuda',) and amp_dtype == torch.float16:
             loss_scaler = NativeScaler(device=device.type)
+            if cfg.amp_init_scale is not None:
+                loss_scaler.load_state_dict(dict(loss_scaler.state_dict(), scale=cfg.amp_init_scale))
 
         if is_primary_from_rank(rank):
             _logger.info('Using native Torch AMP. Training in mixed precision.')

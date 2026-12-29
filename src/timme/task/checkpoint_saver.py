@@ -47,11 +47,14 @@ class CheckpointSaver:
             max_history=10,
             unwrap_fn=unwrap_model,
             task=None,
+            fsdp: bool = False,
     ):
 
         # objects to save state_dicts of
         self.model = model
         self.task = task
+        self.fsdp = fsdp
+        self.writer = not fsdp or torch.distributed.get_rank() == 0
         self.optimizer = optimizer
         self.args = args
         self.model_ema = model_ema
@@ -99,10 +102,17 @@ class CheckpointSaver:
         shutil.copy2(src, dst)
 
     def _save(self, save_path, epoch, metric=None):
+        if self.fsdp:
+            from torch.distributed.checkpoint.state_dict import StateDictOptions, get_optimizer_state_dict
+
+            options = StateDictOptions(full_state_dict=True, cpu_offload=True)
+            optimizer_state = get_optimizer_state_dict(self.model, self.optimizer, options=options)
+        else:
+            optimizer_state = self.optimizer.state_dict()
         save_state = {
             'epoch': epoch,
             'arch': type(self.model).__name__.lower(),
-            'optimizer': self.optimizer.state_dict(),
+            'optimizer': optimizer_state,
             'version': 2,  # version < 2 increments epoch before save
         }
         if self.args is not None:
@@ -120,7 +130,8 @@ class CheckpointSaver:
         if metric is not None:
             save_state['metric'] = metric
         save_state['saver'] = self.state_dict(epoch, metric)
-        torch.save(save_state, save_path)
+        if self.writer:
+            torch.save(save_state, save_path)
 
     def state_dict(self, epoch=None, metric=None):
         """Bookkeeping needed to continue checkpoint management after a resume into the same directory.
@@ -206,6 +217,8 @@ class CheckpointSaver:
         tmp_save_path = os.path.join(self.checkpoint_dir, 'tmp' + self.extension)
         last_save_path = os.path.join(self.checkpoint_dir, 'last' + self.extension)
         self._save(tmp_save_path, epoch, metric)
+        if not self.writer:
+            return None, None
         self._replace(tmp_save_path, last_save_path)
 
         worst_file = self.checkpoint_files[-1] if self.checkpoint_files else None
@@ -257,6 +270,8 @@ class CheckpointSaver:
         Returns:
             Path of the milestone file.
         """
+        if not self.writer:
+            return None
         last_save_path = os.path.join(self.checkpoint_dir, 'last' + self.extension)
         save_path = os.path.join(self.checkpoint_dir, f'milestone-{completed_epochs}' + self.extension)
         self._duplicate(last_save_path, save_path)
@@ -267,6 +282,8 @@ class CheckpointSaver:
         assert epoch >= 0
         tmp_save_path = os.path.join(self.recovery_dir, 'recovery_tmp' + self.extension)
         self._save(tmp_save_path, epoch)
+        if not self.writer:
+            return
 
         filename = '-'.join([self.recovery_prefix, str(epoch), str(batch_idx)]) + self.extension
         save_path = os.path.join(self.recovery_dir, filename)
