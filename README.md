@@ -133,6 +133,22 @@ timme-train-cls \
   --model.torchcompile inductor
 ```
 
+Both trainers default to DDP under `torchrun`. Use `--device.fsdp true` for FSDP2.
+With `--model.torchcompile inductor`, FSDP2 compiles individual encoder blocks before
+sharding. DDP can use the same path with `--model.torchcompile_strategy blocks`.
+See [distributed training and precision](configs/ssl/README.md#distributed-training-and-precision)
+for examples and the available precision settings.
+
+The `model.torchcompile_strategy` options (`task`, `model`, `blocks`) follow
+[OpenCLIP](https://github.com/mlfoundations/open_clip). The default `task` strategy
+keeps timme's existing behavior of compiling the trainable module after DDP wrapping.
+For NEPA and LeJEPA, the loss still runs eagerly.
+
+- **TODO — `task`** Compile the training forward function, including the loss, and
+  the evaluation forward function separately, as in OpenCLIP.
+- **TODO — `step`** Add OpenCLIP's optional compiled training step covering the
+  forward pass, loss, backward pass and optimizer update.
+
 Self-supervised training is encoder-native: `timme-train-ssl` builds a bare
 `timme.create_encoder(...)` via `create_train_model(..., target='encoder')`.
 The SSL tasks train representations directly, without a classifier wrapper/head.

@@ -29,6 +29,54 @@ torchrun --standalone --nproc-per-node=2 -m timme.apps.train_ssl \
     --misc.experiment ibot-s16
 ```
 
+## Distributed training and precision
+
+The same flags work in `train_ssl` and `train_cls`. For example, to run LeJEPA with
+FSDP2, per-block compilation, activation checkpointing and the recipe's BF16 autocast, use
+
+```bash
+torchrun --standalone --nproc-per-node=2 -m timme.apps.train_ssl \
+    -c configs/ssl/lejepa_vit_large_patch16.yaml --data.path "$DATA" \
+    --device.fsdp true --model.torchcompile inductor \
+    --model.torchcompile_strategy blocks --model.grad_checkpointing true
+```
+
+Omit `--model.torchcompile` for eager execution. When compilation is on, the
+`model.torchcompile_strategy` YAML field or corresponding flag selects where it runs.
+
+| Strategy | What gets compiled |
+| --- | --- |
+| `task` (default) | Trainable module after DDP wrapping and task-specific evaluation paths |
+| `model` | Trainable module before DDP wrapping |
+| `blocks` | Individual encoder blocks, including the iBOT teacher, before distributed wrapping |
+
+These strategies follow OpenCLIP. NEPA and LeJEPA losses still run eagerly with `task`.
+See the [compile TODOs](../../README.md#training-and-eval-apps) for function-based
+`task` compilation and the planned `step` strategy.
+
+FSDP2 always uses `blocks` when compilation is enabled. It shards the encoder blocks
+and then the remaining parameters, including projectors and decoders. The block strategy
+requires an encoder with a `blocks` sequence and uses static, full graphs per block.
+`model.torchcompile_dynamic` overrides dynamic shape handling. `model.torchcompile_mode`
+passes through to PyTorch. Activation checkpointing can be enabled independently.
+
+| Precision | Flags to add to the recipes above | Distributed training |
+| --- | --- | --- |
+| BF16 AMP | `--device.amp true --device.amp_dtype bfloat16` | DDP or FSDP2 |
+| FP16 AMP | `--device.amp true --device.amp_dtype float16 --device.amp_init_scale 512` | DDP or FSDP2 |
+| BF16 storage | `--device.amp false --device.model_dtype bfloat16` | DDP or FSDP2 |
+| Native BF16 mixed precision | `--device.amp false --device.fsdp_dtype bfloat16` | FSDP2 only |
+
+Native BF16 uses BF16 parameters for computation with FP32 reductions, master parameters
+and optimizer state. BF16 storage also puts AdamW moments in BF16. The initial FP16
+loss scale is optional and defaults to PyTorch's value. For fused AdamW, set
+`optimizer.opt_kwargs: {fused: true}` in YAML.
+
+FSDP2 requires a distributed launch and PyTorch's public `fully_shard` API. EMA stays on
+the training device. All ranks participate in checkpoint collection and rank zero writes
+a full checkpoint, so allow host memory for the model, optimizer and any EMA copy.
+The same `--model.resume` option works across DDP and FSDP2.
+
 For a short check, add `--loader.batch_size 2 --scheduler.stop_epoch 1`.
 Resume with the same experiment name and batch size, remove the stop limit and
 add `--model.resume auto`. To rank checkpoints by weighted 20-NN accuracy,

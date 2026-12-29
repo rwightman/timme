@@ -88,8 +88,14 @@ returns a dictionary with `loss` for backpropagation and optional outputs or met
   and any teacher used for distillation.
 - [SSL](src/timme/apps/train_ssl.py) calls `create_train_model(..., target='encoder')` and passes the
   bare encoder to `create_ssl_task`. The optimizer takes `task.get_trainable_module()` so it includes
-  task-specific parameters such as the LeJEPA projector or MAE decoder. DDP wraps the trainable
-  module before optional compilation.
+  task-specific parameters such as the LeJEPA projector or MAE decoder.
+
+Both apps call [`prepare_training`](src/timme/engine/parallel.py) for EMA, distributed setup,
+compilation, optimizer construction and resume. [`TrainingTask`](src/timme/task/task.py) selects the
+same encoder blocks for compilation and FSDP2 sharding. Sharding precedes optimizer construction.
+DDP wraps the trainable module after any model or block compilation and before task compilation.
+`task.evaluation()` supplies the eval task and input dtype, gathering root weights for feature
+extraction that bypasses the training forward.
 
 ### Patch masking and attention
 

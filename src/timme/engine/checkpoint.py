@@ -25,7 +25,7 @@ def setup_checkpoint_saver(
         model: nn.Module,
         optimizer: Optimizer,
         cfg: TrainConfig,
-        output_dir: str,
+        output_dir: Optional[str],
         device_env: DeviceEnv,
         model_ema: Optional[Any] = None,
         decreasing_metric: bool = False,
@@ -34,7 +34,7 @@ def setup_checkpoint_saver(
     """Setup checkpoint saver for training.
 
     Creates a CheckpointSaver instance configured for saving model checkpoints
-    during training. Only creates a saver on the primary process.
+    during training. FSDP2 gathers state on all ranks, only rank zero writes files.
 
     Supports both patterns:
     - Old: pass model + model_ema separately
@@ -54,7 +54,7 @@ def setup_checkpoint_saver(
             checkpoint history and best metric tracking are restored from it.
 
     Returns:
-        CheckpointSaver instance on primary process, None otherwise.
+        CheckpointSaver on participating ranks, None otherwise.
 
     Example::
 
@@ -70,7 +70,7 @@ def setup_checkpoint_saver(
             decreasing_metric=False
         )
     """
-    if not is_primary(device_env):
+    if not is_primary(device_env) and not cfg.device.fsdp:
         return None
 
     task = model if hasattr(model, 'get_checkpoint_state') else None
@@ -91,15 +91,16 @@ def setup_checkpoint_saver(
         args=None,  # We pass config differently
         model_ema=actual_ema,
         amp_scaler=device_env.loss_scaler,
-        checkpoint_dir=output_dir,
-        recovery_dir=output_dir,
+        checkpoint_dir=output_dir or '',
+        recovery_dir=output_dir or '',
+        fsdp=cfg.device.fsdp,
         decreasing=decreasing_metric,
         max_history=cfg.misc.checkpoint_hist,
         task=task,
     )
 
     saver = CheckpointSaver(**saver_kwargs)
-    if resume_path and os.path.dirname(os.path.abspath(resume_path)) == os.path.abspath(output_dir):
+    if output_dir and resume_path and os.path.dirname(os.path.abspath(resume_path)) == os.path.abspath(output_dir):
         # Resuming in place, carry on the ranked checkpoint history and best metric tracking
         saver.load_state_dict_from_checkpoint(resume_path)
 

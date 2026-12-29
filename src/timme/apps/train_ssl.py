@@ -63,7 +63,7 @@ import yaml
 from timm import utils
 from timm.models import safe_model_name
 from timme.data import PatchMaskGenerator
-from timme.task import IBOTTask, LeJEPATask, MAETask, NEPATask, SimMIMTask, load_task_ema_checkpoint
+from timme.task import IBOTTask, LeJEPATask, MAETask, NEPATask, SimMIMTask
 
 from timme.engine import (
     TrainConfig,
@@ -77,14 +77,13 @@ from timme.engine import (
     create_train_loader,
     create_multiview_train_loader,
     create_eval_loader,
-    create_train_optimizer,
+    prepare_training,
     create_train_scheduler,
     train_one_epoch,
     validate_knn,
     setup_checkpoint_saver,
     resolve_end_epoch,
     resolve_resume_path,
-    resume_training,
     save_config,
     get_output_dir,
     resolve_ema_dtype,
@@ -454,69 +453,13 @@ def train_ssl(cfg: TrainConfig) -> Optional[float]:
     # Create SSL training task
     task = create_ssl_task(model, cfg, device_env)
 
-    # Setup task-internal EMA (must be before DDP)
-    ema_dtype = resolve_ema_dtype(cfg.ema, device_env.model_dtype)
-    if cfg.ema.model_ema and not task.has_ema():
-        ema_device = 'cpu' if cfg.ema.model_ema_force_cpu else None
-        task.setup_ema(
-            decay=cfg.ema.model_ema_decay,
-            warmup=cfg.ema.model_ema_warmup,
-            device=ema_device,
-            dtype=ema_dtype,
-            stochastic_rounding_seed=cfg.misc.seed,
-        )
-
-    # Create optimizer after task construction so projectors/decoders are included.
-    optimizer = create_train_optimizer(
-        task.get_trainable_module(),
-        cfg.optimizer,
-        device_env,
-        batch_size=cfg.loader.batch_size,
-        grad_accum_steps=cfg.model.grad_accum_steps,
-    )
-
-    # Resume task checkpoint before compile / DDP wrapping.
     resume_path = resolve_resume_path(cfg)
-    resume_epoch = None
-    if resume_path:
-        resume_epoch = resume_training(
-            task,
-            optimizer,
-            resume_path,
-            device_env,
-            no_resume_opt=cfg.model.no_resume_opt,
-        )
-        if task.has_ema():
-            load_task_ema_checkpoint(task, resume_path)
-
-    # Prepare for distributed training
-    if device_env.distributed:
-        task.prepare_distributed(device_ids=[device_env.device], broadcast_buffers=not cfg.device.no_ddp_bb)
-
-    # Compile after DDP wrapping so Dynamo can see distributed wrapper boundaries.
-    if cfg.model.torchcompile:
-        if cfg.model.grad_checkpointing and device_env.distributed:
-            try:
-                from torch import _dynamo
-
-                _dynamo.config.optimize_ddp = False
-                if is_primary(device_env):
-                    _logger.info('Disabled DDP Dynamo optimizer for gradient checkpointing.')
-            except (ImportError, AttributeError):
-                pass
-        task.compile(
-            backend=cfg.model.torchcompile,
-            mode=cfg.model.torchcompile_mode,
-        )
-        if task.has_ema():
-            task.compile_ema(
-                backend=cfg.model.torchcompile,
-                mode=cfg.model.torchcompile_mode,
-            )
+    optimizer, resume_epoch = prepare_training(
+        task, cfg, device_env, batch_size=cfg.loader.batch_size, resume_path=resume_path,
+    )
 
     # Setup output directory and checkpoint saver
     output_dir = None
-    saver = None
     # Checkpoints are ranked by one metric for the whole run so the saver history stays comparable. With KNN eval,
     # rank by KNN accuracy (higher is better), epochs without a KNN eval are kept as unranked checkpoints. Otherwise
     # rank by training loss (lower is better for most SSL objectives).
@@ -535,21 +478,21 @@ def train_ssl(cfg: TrainConfig) -> Optional[float]:
         ])
         output_dir = get_output_dir(cfg.misc.output, exp_name)
 
-        saver = setup_checkpoint_saver(
-            task,
-            optimizer,
-            cfg,
-            output_dir,
-            device_env,
-            decreasing_metric=decreasing_metric,
-            resume_path=resume_path,
-        )
-
         # Save config
         save_config(cfg, output_dir)
 
         # Setup wandb
         setup_wandb(cfg, exp_name, device_env)
+
+    saver = setup_checkpoint_saver(
+        task,
+        optimizer,
+        cfg,
+        output_dir,
+        device_env,
+        decreasing_metric=decreasing_metric,
+        resume_path=resume_path,
+    )
 
     # Create scheduler
     updates_per_epoch = (len(loader_train) + cfg.model.grad_accum_steps - 1) // cfg.model.grad_accum_steps
@@ -639,23 +582,18 @@ def train_ssl(cfg: TrainConfig) -> Optional[float]:
                             cfg.device.dist_bn == 'reduce',
                         )
 
-                eval_task = task.get_eval_task(use_ema=True)
-
-                # Apply KNN config params if the eval_task supports them
-                if hasattr(eval_task, 'knn_k'):
-                    eval_task.knn_k = cfg.ssl.knn_k
-                    eval_task.knn_temperature = cfg.ssl.knn_temperature
-
                 if cfg.ssl.ssl_eval_metric == 'knn':
-                    # KNN evaluation
-                    eval_metrics = validate_knn(
-                        eval_task,
-                        loader_eval_ref,
-                        loader_eval_probe,
-                        device_env,
-                        cfg,
-                        model_dtype=ema_dtype if task.has_ema() else None,
-                    )
+                    with task.evaluation(use_ema=True) as (eval_task, dtype):
+                        eval_task.knn_k = cfg.ssl.knn_k
+                        eval_task.knn_temperature = cfg.ssl.knn_temperature
+                        eval_metrics = validate_knn(
+                            eval_task,
+                            loader_eval_ref,
+                            loader_eval_probe,
+                            device_env,
+                            cfg,
+                            model_dtype=dtype,
+                        )
                     latest_metric = eval_metrics.get('knn_acc', 0.0)
 
                     if is_primary(device_env):

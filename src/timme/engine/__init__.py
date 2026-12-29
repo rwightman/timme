@@ -126,6 +126,8 @@ from .checkpoint import (
     setup_checkpoint_saver,
 )
 
+from .parallel import prepare_training
+
 __all__ = [
     # Configs
     'AugmentConfig',
@@ -184,6 +186,7 @@ __all__ = [
     'get_optimizer_lr',
     'scheduled_epochs',
     # Training
+    'prepare_training',
     'train_one_epoch',
     # Validation
     'validate',

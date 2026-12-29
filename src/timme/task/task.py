@@ -6,8 +6,8 @@ components and outputs for logging.
 """
 
 import logging
-from contextlib import nullcontext
-from typing import Any, Dict, Optional
+from contextlib import contextmanager, nullcontext
+from typing import Any, Dict, Iterator, List, Optional, Tuple
 
 import torch
 import torch.nn as nn
@@ -15,10 +15,30 @@ import torch.nn as nn
 from timm.utils.model import get_state_dict, unwrap_model
 from timm.utils.model_ema import ModelEmaV3
 
-from timme.arch import clean_state_dict
+from timme.arch import ImageEncoder, clean_state_dict
+
+from .eval_task import EvalTask
 
 
 _logger = logging.getLogger(__name__)
+
+
+def _cast_block_buffers(block: nn.Module, dtype: torch.dtype) -> None:
+    """Match derived buffers such as EVA's fixed K bias to FSDP2 compute, leaving running stats alone."""
+    for module in block.modules():
+        for name, buf in module.named_buffers(recurse=False):
+            if name in module._non_persistent_buffers_set and buf.is_floating_point():
+                setattr(module, name, buf.to(dtype))
+
+
+class _TaskEma(ModelEmaV3):
+    """Run timm's EMA (including BF16 stochastic rounding) on matching local shards."""
+
+    def _lerp_all_(self, ema_values: List[torch.Tensor], model_values: List[torch.Tensor], weight: float) -> None:
+        if hasattr(self.module, 'unshard'):
+            ema_values = [v.to_local() if hasattr(v, 'to_local') else v for v in ema_values]
+            model_values = [v.to_local() if hasattr(v, 'to_local') else v for v in model_values]
+        super()._lerp_all_(ema_values, model_values, weight)
 
 
 class TrainingTask(nn.Module):
@@ -59,6 +79,8 @@ class TrainingTask(nn.Module):
         self.device = device if device is not None else torch.device('cpu')
         self.dtype = dtype if dtype is not None else torch.get_default_dtype()
         self.verbose = verbose
+        self.fsdp_enabled = False
+        self._fsdp_param_dtype = None
 
     def _apply(self, fn, *args, **kwargs):
         """Keep self.device and self.dtype in sync with any module conversion.
@@ -101,6 +123,83 @@ class TrainingTask(nn.Module):
 
             self.trainable_module = DDP(trainable_module, device_ids=device_ids, **ddp_kwargs)
         return self
+
+    def _parallel_roots(self) -> Iterator[nn.Module]:
+        yield self.get_trainable_module()
+        if self.has_ema():
+            yield self.get_trainable_module(ema=True).module
+
+    @staticmethod
+    def _get_fsdp_shard_modules(model: nn.Module) -> List[nn.Module]:
+        """Use the same encoder blocks for compilation and sharding, leaving task heads at the root."""
+        return [
+            block for encoder in model.modules() if isinstance(encoder, ImageEncoder)
+            for block in getattr(encoder, 'blocks', ())
+        ]
+
+    def compile_blocks(self, **compile_kwargs) -> None:
+        """Compile blocks in place, keeping checkpoint replay and distributed hooks outside the graph."""
+        compile_kwargs.setdefault('dynamic', False)
+        compile_kwargs.setdefault('fullgraph', True)
+        for model in self._parallel_roots():
+            blocks = self._get_fsdp_shard_modules(model)
+            if not blocks:
+                raise ValueError("Compile strategy 'blocks' requires an encoder with blocks.")
+            for block in blocks:
+                block.compile(**compile_kwargs)
+            if self.verbose:
+                _logger.info(f'Compiled {len(blocks)} encoder blocks.')
+
+    def prepare_fsdp(
+            self,
+            compile_kwargs: Optional[Dict[str, Any]] = None,
+            param_dtype: Optional[torch.dtype] = None,
+    ) -> None:
+        """Compile then shard encoder blocks and root, with matching student and EMA layouts."""
+        try:
+            from torch.distributed.fsdp import MixedPrecisionPolicy, fully_shard
+        except ImportError as exc:
+            raise RuntimeError('FSDP2 requires torch.distributed.fsdp.fully_shard.') from exc
+
+        if compile_kwargs is not None:
+            self.compile_blocks(**compile_kwargs)
+        policy = MixedPrecisionPolicy(param_dtype=param_dtype, reduce_dtype=torch.float32 if param_dtype else None)
+        for model in self._parallel_roots():
+            # Unlike DDP, fully_shard takes each rank's local slice of the initial weights.
+            for tensor in model.state_dict().values():
+                torch.distributed.broadcast(tensor, src=0)
+            blocks = self._get_fsdp_shard_modules(model)
+            for block in blocks:
+                if param_dtype is not None:
+                    _cast_block_buffers(block, param_dtype)
+                fully_shard(block, mp_policy=policy)
+            fully_shard(model, mp_policy=policy, reshard_after_forward=model is not self.trainable_module)
+            if self.verbose:
+                _logger.info(f'FSDP2 sharded {len(blocks)} blocks and root with {policy}.')
+
+        self.fsdp_enabled = True
+        self._fsdp_param_dtype = param_dtype
+
+    @contextmanager
+    def evaluation(self, use_ema: bool = True) -> Iterator[Tuple[EvalTask, Optional[torch.dtype]]]:
+        """Yield the eval task and any input dtype override for the duration of validation.
+
+        Feature extraction can bypass the trainable root's forward. Gather its parameters here and
+        restore the shards before checkpointing. Encoder blocks still gather one at a time.
+        """
+        ema = use_ema and self.has_ema()
+        eval_task = self.get_eval_task(use_ema=ema)
+        dtype = self.get_trainable_module(ema=True).dtype if ema else None
+        if not self.fsdp_enabled:
+            yield eval_task, dtype
+            return
+
+        root = unwrap_model(self.get_trainable_module(ema=ema))
+        root.unshard()
+        try:
+            yield eval_task, self._fsdp_param_dtype or dtype
+        finally:
+            root.reshard()
 
     def _maybe_disable_ddp_dynamo_optimizer(self, module: Optional[nn.Module] = None) -> bool:
         """Disable Dynamo's DDP optimizer for DDP + activation checkpointing.
@@ -186,7 +285,7 @@ class TrainingTask(nn.Module):
         """Create an EMA copy of the trainable module."""
         if warmup is not None:
             use_warmup = warmup
-        self.trainable_module_ema = ModelEmaV3(
+        self.trainable_module_ema = _TaskEma(
             self.get_trainable_module(),
             decay=decay,
             use_warmup=use_warmup,
@@ -255,6 +354,23 @@ class TrainingTask(nn.Module):
         """Load task-owned state outside the eval model state_dict."""
         return None
 
+    def _module_state_dict(self, module: nn.Module, unwrap_fn=unwrap_model) -> Dict[str, Any]:
+        if not self.fsdp_enabled:
+            return get_state_dict(module, unwrap_fn)
+        from torch.distributed.checkpoint.state_dict import StateDictOptions, get_model_state_dict
+
+        options = StateDictOptions(full_state_dict=True, cpu_offload=True)
+        return get_model_state_dict(unwrap_fn(module), options=options)
+
+    def _load_module_state_dict(self, module: nn.Module, state: Dict[str, Any], strict: bool) -> None:
+        if not self.fsdp_enabled:
+            module.load_state_dict(state, strict=strict)
+            return
+        from torch.distributed.checkpoint.state_dict import StateDictOptions, set_model_state_dict
+
+        options = StateDictOptions(full_state_dict=True, strict=strict)
+        set_model_state_dict(module, state, options=options)
+
     def get_checkpoint_state(
             self,
             ema: bool = False,
@@ -269,7 +385,7 @@ class TrainingTask(nn.Module):
         task_key = 'task_state_ema' if ema else 'task_state'
         task_state = self.get_task_state(ema=ema)
 
-        state = {model_key: clean_state_dict(get_state_dict(eval_model, unwrap_fn))}
+        state = {model_key: clean_state_dict(self._module_state_dict(eval_model, unwrap_fn))}
         if task_state:
             state[task_key] = task_state
         return state
@@ -287,16 +403,26 @@ class TrainingTask(nn.Module):
             if ema:
                 raise RuntimeError("Cannot load EMA checkpoint state before setup_ema().")
             raise RuntimeError("Cannot load checkpoint state without an eval model.")
-        unwrap_model(eval_model).load_state_dict(clean_state_dict(state_dict), strict=strict)
+        self._load_module_state_dict(unwrap_model(eval_model), clean_state_dict(state_dict), strict)
         self.load_task_state(task_state, strict=strict, ema=ema)
+
+    @contextmanager
+    def _fsdp_no_sync(self, module: nn.Module) -> Iterator[None]:
+        module.set_requires_gradient_sync(False)
+        try:
+            yield
+        finally:
+            module.set_requires_gradient_sync(True)
 
     def no_sync(self):
         """Return a no-sync context for gradient accumulation.
 
-        Tasks that wrap a trainable component with DDP delegate to that
-        component's no_sync(). Non-distributed tasks use a no-op context.
+        Defer gradient reduction until the last microbatch for both DDP and FSDP2.
+        Non-distributed tasks use a no-op context.
         """
         module = self.get_trainable_module()
+        if self.fsdp_enabled:
+            return self._fsdp_no_sync(module)
         if module is not None and module is not self and hasattr(module, 'no_sync'):
             return module.no_sync()
         return nullcontext()

@@ -739,7 +739,7 @@ class FeatureDistillationTask(TrainingTask):
         trainable = unwrap_model(module)
         if trainable.projection is None:
             return {}
-        return {'projection': trainable.projection.state_dict()}
+        return {'projection': self._module_state_dict(trainable.projection)}
 
     def get_clip_parameters(self, exclude_head: bool = False):
         trainable = unwrap_model(self.trainable_module)
@@ -772,7 +772,7 @@ class FeatureDistillationTask(TrainingTask):
             if strict:
                 raise RuntimeError("Checkpoint has projection task state but task has no projection.")
             return
-        trainable.projection.load_state_dict(projection_state, strict=strict)
+        self._load_module_state_dict(trainable.projection, projection_state, strict)
 
     def forward(
             self,
