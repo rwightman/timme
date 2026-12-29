@@ -1,4 +1,4 @@
-"""NEPA (Next Embedding Prediction Architecture) training task.
+"""NEPA (Next-Embedding Predictive Autoregression) training task.
 
 NEPA is a self-supervised learning method for Vision Transformers that trains
 the model to predict input embeddings from output embeddings, either at shifted
@@ -87,6 +87,8 @@ def prediction_loss(
     h_out = h_out[:, num_prefix_tokens:, :]
 
     if shift:
+        if target.shape[1] < 2:
+            raise ValueError('Shifted NEPA prediction requires at least two patches.')
         # Predict next position: output[t] predicts target[t+1]
         prediction = h_out[:, :-1, :]
         target = target[:, 1:, :]
@@ -454,13 +456,17 @@ class NEPAFeatureModel(FeatureEvalModel):
             prefix_bidirectional: bool = False,
     ):
         super().__init__(model)
-        self.encoder = _resolve_encoder(model)
         self.causal = causal
         self.prefix_bidirectional = prefix_bidirectional
 
+    @property
+    def encoder(self) -> nn.Module:
+        return _resolve_encoder(self.model)
+
     def forward(self, input: torch.Tensor) -> torch.Tensor:
-        attn_mask, is_causal = build_attn_mask(self.encoder, input, self.causal, self.prefix_bidirectional)
-        return forward_embeddings(self.encoder, input, attn_mask=attn_mask, is_causal=is_causal)[1]
+        encoder = self.encoder
+        attn_mask, is_causal = build_attn_mask(encoder, input, self.causal, self.prefix_bidirectional)
+        return forward_embeddings(encoder, input, attn_mask=attn_mask, is_causal=is_causal)[1]
 
 
 class NEPATrainableModule(nn.Module):
@@ -507,11 +513,16 @@ class NEPATrainableModule(nn.Module):
                 "'patch_embed', '_pos_embed', and '_forward_features'."
             )
         _check_no_patch_drop(encoder)
+        if pixel_decoder is not None and not causal:
+            raise ValueError('NEPA pixel prediction requires causal attention (shift=True).')
         self.model = model
-        self.encoder = encoder
         self.pixel_decoder = pixel_decoder
         self.causal = causal
         self.prefix_bidirectional = prefix_bidirectional
+
+    @property
+    def encoder(self) -> nn.Module:
+        return _resolve_encoder(self.model)
 
     def forward(
             self,
@@ -528,9 +539,10 @@ class NEPATrainableModule(nn.Module):
                 - 'target_embeddings': Patch embeddings before position embedding [B, N_patches, D]
                 - 'pixel_pred': Predicted pixels [B, N_patches-1, patch_pixels] (if decoder enabled)
         """
-        attn_mask, is_causal = build_attn_mask(self.encoder, x, self.causal, self.prefix_bidirectional)
+        encoder = self.encoder
+        attn_mask, is_causal = build_attn_mask(encoder, x, self.causal, self.prefix_bidirectional)
         target_embeddings, output_embeddings = forward_embeddings(
-            self.encoder,
+            encoder,
             x,
             attn_mask=attn_mask,
             is_causal=is_causal,
@@ -544,7 +556,7 @@ class NEPATrainableModule(nn.Module):
         if self.pixel_decoder is not None:
             # Predict pixels for next-patch prediction
             # Exclude prefix tokens (CLS, etc.) and last token (no next target)
-            num_prefix = getattr(self.encoder, 'num_prefix_tokens', 1)
+            num_prefix = getattr(encoder, 'num_prefix_tokens', 1)
             patch_embeds = output_embeddings[:, num_prefix:-1, :]  # [B, N_patches-1, D]
             output['pixel_pred'] = self.pixel_decoder(patch_embeds)
 
@@ -552,7 +564,7 @@ class NEPATrainableModule(nn.Module):
 
 
 class NEPATask(TrainingTask):
-    """NEPA (Next Embedding Prediction Architecture) training task.
+    """NEPA (Next-Embedding Predictive Autoregression) training task.
 
     Self-supervised task that trains a ViT to predict input embeddings from
     output embeddings. The prediction target is the input embedding at either
@@ -566,7 +578,7 @@ class NEPATask(TrainingTask):
         model: A timme ViT/EVA-style ImageEncoder.
         shift: If True, predict next position (h_out[t] -> h_in[t+1]).
                If False, predict same position (default: True)
-        pixel_decoder_cfg: Config dict for PixelDecoder (None to disable pixel loss)
+        pixel_decoder_cfg: Config dict for next-patch pixel prediction. Requires shift=True.
         pixel_loss_weight: Weight for pixel prediction loss (default: 1.0)
         pixel_loss_type: Pixel loss type ('mse' or 'l1')
         norm_pixel_target: Normalize pixel targets per-patch
@@ -651,6 +663,7 @@ class NEPATask(TrainingTask):
                 in_chans=getattr(encoder, 'in_chans', 3),
                 **pixel_decoder_cfg,
             )
+            pixel_decoder.to(next(encoder.parameters()))
             self._patch_size = encoder.patch_embed.patch_size[0]
 
         # Use causal masking when shift=True (next-token prediction)

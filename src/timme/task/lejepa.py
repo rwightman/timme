@@ -264,7 +264,7 @@ class LeJEPATask(TrainingTask):
 
     Example:
         >>> # With a timme encoder
-        >>> model = timme.create_encoder('vit_small_patch16_224', pretrained=False)
+        >>> model = timme.create_encoder('vit_small_patch16_224', dynamic_img_size=True)
         >>> task = LeJEPATask(model, proj_dim=128, lamb=0.02)
         >>>
         >>> # Forward pass with multi-view input
@@ -319,6 +319,20 @@ class LeJEPATask(TrainingTask):
                 f"LeJEPATask: proj_dim={proj_dim}, proj_hidden={proj_hidden}, "
                 f"proj_layers={proj_layers}, lambda={lamb}, num_slices={num_slices}, pool={pool or 'default'}"
             )
+
+    def get_task_state(self, module: Optional[nn.Module] = None, ema: bool = False) -> dict[str, int]:
+        # Count forwards, including each microbatch during gradient accumulation.
+        return {} if ema else {'sigreg_step': self.sigreg.step}
+
+    def load_task_state(
+            self,
+            state: Optional[dict[str, int]],
+            strict: bool = True,
+            module: Optional[nn.Module] = None,
+            ema: bool = False,
+    ) -> None:
+        if not ema:
+            self.sigreg.step = (state or {}).get('sigreg_step', 0)
 
     def get_eval_task(self, use_ema: bool = True) -> SSLEvalTask:
         """Get evaluation task for feature extraction.
@@ -379,8 +393,12 @@ class LeJEPATask(TrainingTask):
                 - 'sigreg_loss': SIGReg component (for logging)
                 - 'inv_loss': Invariance component (for logging)
         """
+        global_views, local_views = split_multicrop_input(input)
+        num_global = global_views.shape[1]
+        num_local = local_views.shape[1] if local_views is not None else 0
+        if num_global < 1 or num_global + num_local < 2:
+            raise ValueError('LeJEPA requires at least two views, including at least one global view.')
         embeddings, projections = self.trainable_module(input)
-        num_global = split_multicrop_input(input)[0].shape[1]
 
         # SIGReg loss - constrain every view's projections to an isotropic Gaussian
         sigreg_loss = self.sigreg(projections)

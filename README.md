@@ -131,6 +131,8 @@ timme-train-cls \
 Self-supervised training is encoder-native: `timme-train-ssl` builds a bare
 `timme.create_encoder(...)` via `create_train_model(..., target='encoder')`.
 The SSL tasks train representations directly, without a classifier wrapper/head.
+See the [ViT-L training recipes](configs/ssl/README.md) for multi-crop LeJEPA
+and causal NEPA with RoPE, QK normalization and LayerScale.
 
 ```bash
 # NEPA
@@ -281,7 +283,8 @@ encoder. For DDP plus `torch.compile`, the apps apply distributed wrapping befor
 task compilation; when gradient checkpointing is enabled, timme disables Dynamo's
 DDP optimizer guard path that is known to fail in recent PyTorch versions.
 
-Config files are YAML dataclass trees with the same dotted keys as the CLI:
+Config files are YAML dataclass trees with the same dotted keys as the CLI.
+Save this example as `configs/nepa_vit.yaml`.
 
 ```yaml
 model:

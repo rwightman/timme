@@ -104,6 +104,43 @@ def test_sigreg_distributed_matches_global_batch():
 # --- LeJEPA
 
 
+def test_lejepa_resume_restores_next_sigreg_draw():
+    def create_task():
+        encoder = timme.create_encoder('vit_tiny_patch16_224', img_size=32, depth=1)
+        return _lejepa(encoder, seed=7)
+
+    task = create_task()
+    x = torch.randn(3, 2, 3, 32, 32)
+    task(x)
+    task(x)
+    checkpoint = task.get_checkpoint_state()
+    resumed = create_task()
+    resumed.load_checkpoint_state(**checkpoint)
+    assert resumed.sigreg.step == 2
+    resumed.load_task_state(None, ema=True)
+    expected = task(x)['loss']
+    actual = resumed(x)['loss']
+    torch.testing.assert_close(actual, expected)
+    expected.backward()
+    actual.backward()
+    torch.testing.assert_close(
+        task.trainable_module.projector[0].weight.grad,
+        resumed.trainable_module.projector[0].weight.grad,
+    )
+    resumed.load_checkpoint_state(checkpoint['state_dict'])  # Older checkpoints omit task state.
+    assert resumed.sigreg.step == 0
+
+
+def test_lejepa_requires_two_views_including_a_global_view():
+    task = _lejepa(timme.create_encoder('vit_tiny_patch16_224', img_size=32, depth=1))
+    x = torch.randn(2, 1, 3, 32, 32)
+    with pytest.raises(ValueError, match='at least two views'):
+        task(x)
+    with pytest.raises(ValueError, match='global view'):
+        task({'global': x[:, :0], 'local': x.expand(-1, 2, -1, -1, -1)})
+    assert torch.isfinite(task({'global': x, 'local': x.flip(-1)})['loss'])
+
+
 def test_lejepa_multicrop_centers_on_global_views():
     encoder = timme.create_encoder('vit_tiny_patch16_224', img_size=32, dynamic_img_size=True)
     task = _lejepa(encoder)
@@ -192,6 +229,50 @@ def test_input_helpers_handle_dict_and_view_batches():
 # --- NEPA
 
 
+def test_nepa_ema_updates_each_parameter_once():
+    encoder = timme.create_encoder('vit_tiny_patch16_224', img_size=32, depth=1)
+    task = NEPATask(encoder, verbose=False)
+    with torch.no_grad():
+        encoder.patch_embed.proj.weight.zero_()
+        ema = task.setup_ema(decay=0.9)
+        encoder.patch_embed.proj.weight.fill_(1.)
+        task.update_ema()
+    weight = ema.module.encoder.patch_embed.proj.weight
+    torch.testing.assert_close(weight, torch.full_like(weight, 0.1))
+
+
+def test_nepa_checkpoint_registers_encoder_once():
+    encoder = timme.create_encoder('vit_tiny_patch16_224', img_size=32, depth=1)
+    task = NEPATask(encoder, verbose=False)
+    task.setup_ema()
+    expected = {'model.' + key for key in encoder.state_dict()}
+    for ema in (False, True):
+        state = task.get_checkpoint_state(ema=ema)['state_dict_ema' if ema else 'state_dict']
+        assert state.keys() == expected
+        task.load_checkpoint_state(state, ema=ema)
+
+
+def test_nepa_shift_requires_two_patches():
+    x = torch.randn(2, 1, 8)
+    with pytest.raises(ValueError, match='at least two patches'):
+        prediction_loss(x, x)
+    torch.testing.assert_close(prediction_loss(x, x, shift=False), torch.tensor(-1.))
+
+
+def test_nepa_pixel_decoder_requires_causal_attention():
+    encoder = timme.create_encoder('vit_tiny_patch16_224', img_size=32, depth=1)
+    with pytest.raises(ValueError, match='shift=True'):
+        NEPATask(encoder, shift=False, pixel_decoder_cfg={'depth': 0}, verbose=False)
+
+
+def test_nepa_pixel_decoder_follows_encoder():
+    encoder = timme.create_encoder('vit_tiny_patch16_224', img_size=32, depth=1).to('meta', torch.bfloat16)
+    task = NEPATask(encoder, pixel_decoder_cfg={'depth': 0}, verbose=False)
+    for param in task.pixel_decoder.parameters():
+        assert param.device.type == 'meta'
+        assert param.dtype == torch.bfloat16
+
+
 def test_nepa_targets_exclude_position_embedding():
     encoder = timme.create_encoder('vit_tiny_patch16_224', img_size=32)
     x = torch.randn(2, 3, 32, 32)
@@ -274,9 +355,10 @@ def test_nepa_rope_coord_aug_train_only(name, img_size):
     encoder = timme.create_encoder(name, img_size=img_size, rope_shift_coords=1.0, rope_rescale_coords=2.0)
     task = NEPATask(encoder, verbose=False)
     x = torch.randn(2, 3, img_size, img_size)
-    assert not torch.equal(task(x)['loss'], task(x)['loss'])
+    # A small LayerScale can round distinct token sequences to the same scalar loss.
+    assert not torch.equal(task(x)['output'], task(x)['output'])
     task.eval()
-    assert torch.equal(task(x)['loss'], task(x)['loss'])
+    assert torch.equal(task(x)['output'], task(x)['output'])
 
 
 def test_eval_knn_causal_feature_extraction():
