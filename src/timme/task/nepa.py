@@ -16,7 +16,7 @@ Optionally includes pixel-space prediction for hybrid embedding + pixel loss.
 """
 
 import logging
-from typing import Any, Dict, Optional, Tuple, Type, Union
+from typing import Dict, Optional, Tuple, Type, Union
 
 import torch
 import torch.nn as nn
@@ -519,27 +519,6 @@ class NEPATrainableModule(nn.Module):
         self.pixel_decoder = pixel_decoder
         self.causal = causal
         self.prefix_bidirectional = prefix_bidirectional
-
-    def _load_from_state_dict(
-            self,
-            state_dict: dict[str, torch.Tensor],
-            prefix: str,
-            local_metadata: dict[str, Any],
-            strict: bool,
-            missing_keys: list[str],
-            unexpected_keys: list[str],
-            error_msgs: list[str],
-    ) -> None:
-        # Older wrappers registered the same encoder twice. Keep the model keys for strict resume.
-        alias = prefix + 'encoder.'
-        for key in list(state_dict):
-            if key.startswith(alias):
-                name = key[len(alias):]
-                if prefix + 'model.' + name in state_dict or prefix + 'model.encoder.' + name in state_dict:
-                    del state_dict[key]
-        super()._load_from_state_dict(
-            state_dict, prefix, local_metadata, strict, missing_keys, unexpected_keys, error_msgs,
-        )
 
     @property
     def encoder(self) -> nn.Module:

@@ -241,18 +241,15 @@ def test_nepa_ema_updates_each_parameter_once():
     torch.testing.assert_close(weight, torch.full_like(weight, 0.1))
 
 
-def test_nepa_strict_resume_with_legacy_encoder_alias():
+def test_nepa_checkpoint_registers_encoder_once():
     encoder = timme.create_encoder('vit_tiny_patch16_224', img_size=32, depth=1)
     task = NEPATask(encoder, verbose=False)
-    state = task.get_checkpoint_state()['state_dict']
-    assert all(key.startswith('model.') for key in state)
-    state.update({'encoder.' + key: tensor for key, tensor in encoder.state_dict().items()})
     task.setup_ema()
-    task.load_checkpoint_state(state)
-    task.load_checkpoint_state(state, ema=True)
-    state['encoder.unknown'] = torch.ones(1)
-    with pytest.raises(RuntimeError, match='encoder.unknown'):
-        task.load_checkpoint_state(state)
+    expected = {'model.' + key for key in encoder.state_dict()}
+    for ema in (False, True):
+        state = task.get_checkpoint_state(ema=ema)['state_dict_ema' if ema else 'state_dict']
+        assert state.keys() == expected
+        task.load_checkpoint_state(state, ema=ema)
 
 
 def test_nepa_shift_requires_two_patches():
