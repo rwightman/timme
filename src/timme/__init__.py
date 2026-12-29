@@ -67,5 +67,5 @@ from .models import (
     GEMMA4_CFGS,
 )
 
-__version__ = '0.0.5'
+__version__ = '0.0.6'
 
