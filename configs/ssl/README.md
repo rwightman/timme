@@ -1,4 +1,4 @@
-# Self-supervised ViT-L training
+# Self-supervised ViT training
 
 These are starting points for ImageNet-1k pretraining from scratch. They use timme's
 native SSL tasks, BF16 autocast, FP32 parameters, AdamW and a cosine schedule.
@@ -15,6 +15,18 @@ torchrun --standalone --nproc-per-node=2 -m timme.apps.train_ssl \
 torchrun --standalone --nproc-per-node=2 -m timme.apps.train_ssl \
     -c configs/ssl/nepa_vit_large_patch14.yaml --data.path "$DATA" \
     --misc.experiment nepa-l14
+
+torchrun --standalone --nproc-per-node=2 -m timme.apps.train_ssl \
+    -c configs/ssl/mae_vit_large_patch16.yaml --data.path "$DATA" \
+    --misc.experiment mae-l16
+
+torchrun --standalone --nproc-per-node=2 -m timme.apps.train_ssl \
+    -c configs/ssl/simmim_vit_base_patch16.yaml --data.path "$DATA" \
+    --misc.experiment simmim-b16
+
+torchrun --standalone --nproc-per-node=2 -m timme.apps.train_ssl \
+    -c configs/ssl/ibot_vit_small_patch16.yaml --data.path "$DATA" \
+    --misc.experiment ibot-s16
 ```
 
 For a short check, add `--loader.batch_size 2 --scheduler.stop_epoch 1`.
@@ -56,3 +68,45 @@ launcher scales that rate linearly with global batch and uses 4,096 images per
 update. Revisit the rate when changing batch size. This recipe enables EMA and
 uses causal mean-pooled patch features for kNN. Pass `--causal` when evaluating
 the same encoder separately with `timme-eval-knn`.
+
+## MAE
+
+[ViT-L/16 recipe](mae_vit_large_patch16.yaml) · [Reference training](https://github.com/facebookresearch/mae/blob/main/PRETRAIN.md)
+
+The encoder sees 49 of the 196 patches. An eight-block, 512-wide decoder with
+16 attention heads restores the full grid. Only hidden patches contribute to
+normalized pixel MSE. This uses timme's standard ViT with learned encoder
+positions and fixed sine/cosine decoder positions. Training runs for 40 warmup
+and 760 cosine epochs. The peak learning rate scales linearly from 0.00015 per
+256 images, including gradient accumulation.
+
+## SimMIM
+
+[ViT-B/16 recipe](simmim_vit_base_patch16.yaml) · [Reference configuration](https://github.com/microsoft/SimMIM/blob/main/configs/vit_base__800ep/simmim_pretrain__vit_base__img224__800ep.yaml)
+
+The recipe uses 224px crops and a 32px mask grid. At a mask ratio of 0.6,
+30 of 49 cells are masked. Each cell covers four adjacent 16px patches.
+The linear decoder predicts pixels for individual encoder patches. SimMIM
+initializes a zero mask token with a truncated normal (standard deviation 0.02)
+and keeps any nonzero token supplied by the encoder. Training
+uses 10 warmup and 790 cosine epochs with a fixed peak learning rate of 0.0001.
+
+For finer masks, append `--ssl.simmim_mask_patch_size 16` to the command above.
+An 8px encoder supports 8px, 16px and 32px cells. Omit the setting from the
+YAML to use the encoder patch size. Both image dimensions must be divisible
+by the cell size, with at least two cells in total.
+
+## iBOT
+
+[ViT-S/16 recipe](ibot_vit_small_patch16.yaml) · [Reference training](https://github.com/bytedance/ibot#pre-training)
+
+The student receives two 224px global crops and ten 96px local crops. Half
+of the global crops get block masks covering roughly 10–50% of their patches.
+The teacher receives unmasked global crops. Images and patches share an
+8,192-way projection head with separate running centers.
+
+Teacher temperature rises linearly from 0.04 to 0.07 over the first 30 epochs.
+Teacher momentum follows a cosine curve from 0.996 to 1.0 over optimizer
+updates. The learning rate scales linearly from 0.0005 per 256 images, with
+10 warmup and 790 cosine epochs. Weight decay stays at 0.04. Keep the batch
+size and accumulation settings unchanged when resuming a scheduled run.
