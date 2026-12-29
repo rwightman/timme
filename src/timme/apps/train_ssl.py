@@ -2,7 +2,7 @@
 """Self-supervised learning training script using timme.engine infrastructure.
 
 A modern, modular training script for self-supervised learning methods including:
-- NEPA (Next Embedding Prediction Architecture)
+- NEPA (Next-Embedding Predictive Autoregression)
 - LeJEPA (Lean Joint-Embedding Predictive Architecture)
 - Future: JEPA, AIM, MAE-style methods
 
@@ -33,7 +33,7 @@ CLI usage::
         --scheduler.epochs 100
 
     # With config file
-    python -m timme.apps.train_ssl -c configs/nepa_vit.yaml --data.path /path/to/data
+    python -m timme.apps.train_ssl -c configs/ssl/nepa_vit_large_patch14.yaml --data.path /path/to/data
 
 Programmatic usage (for testing)::
 

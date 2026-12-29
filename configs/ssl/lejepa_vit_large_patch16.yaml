@@ -1,0 +1,39 @@
+# ViT-L/16 with two global crops and six local crops.
+device:
+  amp: true
+  amp_dtype: bfloat16
+model:
+  model: vit_large_patch16_224
+  img_size: 224
+  model_kwargs:
+    dynamic_img_size: true
+loader:
+  batch_size: 32
+  workers: 10
+  pin_mem: true
+augment:
+  train_interpolation: bicubic
+  color_jitter: 0.4
+  grayscale_prob: 0.2
+ssl:
+  ssl_method: lejepa
+  num_views: 2
+  num_local_views: 6
+  local_crop_size: 96
+  global_crop_scale: [0.4, 1.0]
+  local_crop_scale: [0.05, 0.4]
+  lejepa_pool: token
+  lejepa_proj_hidden: 2048
+  lejepa_proj_layers: 2
+  lejepa_proj_dim: 128
+  lejepa_num_slices: 256
+  lejepa_num_knots: 17
+  lejepa_lamb: 0.02
+optimizer:
+  opt: adamw
+  lr: 0.0005
+  weight_decay: 0.01
+scheduler:
+  sched: cosine
+  epochs: 90
+  warmup_epochs: 10
