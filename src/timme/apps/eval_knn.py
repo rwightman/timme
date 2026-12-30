@@ -62,12 +62,78 @@ parser.add_argument(
     help='path to checkpoint (default: none, use pretrained)',
 )
 parser.add_argument(
+    '--use-ema',
+    dest='use_ema',
+    action='store_true',
+    default=False,
+    help='use EMA version of weights if present',
+)
+parser.add_argument(
     '--pretrained',
     action='store_true',
     default=False,
     help='use pretrained weights if no checkpoint specified',
 )
 parser.add_argument('--model-kwargs', nargs='*', default={}, action=ParseKwargs)
+parser.add_argument(
+    '--img-size',
+    default=None,
+    type=int,
+    metavar='N',
+    help='input image dimension, uses model default if empty',
+)
+parser.add_argument(
+    '--in-chans',
+    type=int,
+    default=None,
+    metavar='N',
+    help='image input channels (default: None => 3)',
+)
+parser.add_argument(
+    '--input-size',
+    default=None,
+    nargs=3,
+    type=int,
+    metavar='N',
+    help='input all image dimensions (c h w, e.g. --input-size 3 224 224), uses model default if empty',
+)
+parser.add_argument(
+    '--crop-pct',
+    default=None,
+    type=float,
+    metavar='N',
+    help='input image center crop pct',
+)
+parser.add_argument(
+    '--crop-mode',
+    default=None,
+    type=str,
+    metavar='N',
+    help='input image crop mode (squash, border, center). Model default if None.',
+)
+parser.add_argument(
+    '--mean',
+    type=float,
+    nargs='+',
+    default=None,
+    metavar='MEAN',
+    help='override mean pixel value of dataset',
+)
+parser.add_argument(
+    '--std',
+    type=float,
+    nargs='+',
+    default=None,
+    metavar='STD',
+    help='override std deviation of dataset',
+)
+parser.add_argument(
+    '--interpolation',
+    default='',
+    type=str,
+    metavar='NAME',
+    help='image resize interpolation type (overrides model)',
+)
 
 # Data
 parser.add_argument('--data-dir', metavar='DIR', help='path to dataset')
@@ -298,6 +364,24 @@ def extract_features(
     return features, labels
 
 
+def select_checkpoint_state_dict(checkpoint, use_ema: bool = False):
+    """Select the model (or EMA) state dict from a loaded checkpoint container."""
+    if not isinstance(checkpoint, dict):
+        return checkpoint
+    if use_ema:
+        for key in ('state_dict_ema', 'model_ema'):
+            if checkpoint.get(key) is not None:
+                _logger.info(f'Selecting {key} from checkpoint')
+                return checkpoint[key]
+        _logger.warning(
+            'EMA weights requested (--use-ema) but not found in checkpoint; falling back to regular weights'
+        )
+    for key in ('state_dict', 'model'):
+        if checkpoint.get(key) is not None:
+            return checkpoint[key]
+    return checkpoint
+
+
 def unwrap_encoder_state_dict(state_dict):
     """Normalize task/classifier checkpoint keys for loading into a bare encoder."""
     state_dict = clean_state_dict(OrderedDict(state_dict))
@@ -419,25 +503,36 @@ def main():
 
     device = torch.device(args.device)
 
+    # Resolve encoder kwargs so fixed-grid encoders match explicit --img-size / --input-size / --in-chans
+    in_chans = args.in_chans
+    if in_chans is None and args.input_size is not None:
+        in_chans = args.input_size[0]
+    encoder_kwargs = dict(args.model_kwargs)
+    if in_chans is not None:
+        encoder_kwargs.setdefault('in_chans', in_chans)
+    input_size = tuple(args.input_size) if args.input_size is not None else None
+    if input_size is not None:
+        encoder_kwargs.setdefault('img_size', input_size[-2:])
+    elif args.img_size is not None:
+        encoder_kwargs.setdefault('img_size', args.img_size)
+    elif encoder_kwargs.get('img_size') is not None:
+        size = encoder_kwargs['img_size']
+        ch = in_chans or encoder_kwargs.get('in_chans') or 3
+        input_size = (ch, size, size) if isinstance(size, int) else (ch, *size)
+
     # Create encoder
     _logger.info(f'Creating encoder: {args.model}')
     model = timme.create_encoder(
         args.model,
         pretrained=args.pretrained and not args.checkpoint,
-        **args.model_kwargs,
+        **encoder_kwargs,
     )
 
     # Load checkpoint
     if args.checkpoint:
         _logger.info(f'Loading checkpoint: {args.checkpoint}')
         checkpoint = torch.load(args.checkpoint, map_location='cpu', weights_only=False)
-        if 'state_dict' in checkpoint:
-            state_dict = checkpoint['state_dict']
-        elif 'model' in checkpoint:
-            state_dict = checkpoint['model']
-        else:
-            state_dict = checkpoint
-
+        state_dict = select_checkpoint_state_dict(checkpoint, use_ema=args.use_ema)
         state_dict = unwrap_encoder_state_dict(state_dict)
 
         msg = model.load_state_dict(state_dict, strict=False)
@@ -462,7 +557,12 @@ def main():
         feature_model = torch.compile(feature_model, backend=args.torchcompile, mode=args.torchcompile_mode)
 
     # Resolve data config
-    data_config = resolve_data_config(vars(args), model=model)
+    data_args = dict(vars(args))
+    if input_size is not None:
+        data_args['input_size'] = input_size
+    if in_chans is not None:
+        data_args['in_chans'] = in_chans
+    data_config = resolve_data_config(data_args, model=model)
     _logger.info(f'Data config: {data_config}')
 
     # Create datasets
@@ -497,6 +597,7 @@ def main():
         std=data_config['std'],
         num_workers=args.workers,
         crop_pct=data_config['crop_pct'],
+        crop_mode=data_config.get('crop_mode'),
         pin_memory=args.pin_mem,
         device=device,
         persistent_workers=args.workers > 0,
@@ -512,6 +613,7 @@ def main():
         std=data_config['std'],
         num_workers=args.workers,
         crop_pct=data_config['crop_pct'],
+        crop_mode=data_config.get('crop_mode'),
         pin_memory=args.pin_mem,
         device=device,
         persistent_workers=args.workers > 0,

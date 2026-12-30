@@ -267,20 +267,37 @@ class ClassificationEvalTask(EvalTask):
             return result
 
     def compute_metrics(self) -> Dict[str, float]:
-        """Compute final accuracy metrics.
+        """Compute final accuracy metrics, reduced across distributed ranks when active.
 
         Returns:
             Dictionary with acc1, acc5 (if in topk), and sample count
         """
-        if self._total == 0:
+        counts = [float(self._correct[k]) for k in self.topk] + [float(self._total)]
+        if torch.distributed.is_available() and torch.distributed.is_initialized():
+            if torch.distributed.get_backend() == 'gloo':
+                device = torch.device('cpu')
+            else:
+                param = next(self.trainable_module.parameters(), None)
+                if param is not None and param.device.type not in ('cpu', 'meta'):
+                    device = param.device
+                elif torch.cuda.is_available():
+                    device = torch.device('cuda', torch.cuda.current_device())
+                else:
+                    device = torch.device('cpu')
+            stats = torch.tensor(counts, dtype=torch.float64, device=device)
+            torch.distributed.all_reduce(stats)
+            counts = stats.tolist()
+
+        total = counts[-1]
+        if total == 0:
             metrics = {f'acc{k}': 0.0 for k in self.topk}
             metrics['eval_samples'] = 0.0
             return metrics
 
         metrics = {}
-        for k in self.topk:
-            metrics[f'acc{k}'] = 100.0 * self._correct[k] / self._total
-        metrics['eval_samples'] = float(self._total)
+        for k, correct_k in zip(self.topk, counts[:-1]):
+            metrics[f'acc{k}'] = 100.0 * correct_k / total
+        metrics['eval_samples'] = float(total)
 
         return metrics
 
@@ -530,13 +547,23 @@ class SSLEvalTask(EvalTask):
         num_classes = int(max(gallery_targets.max().item(), query_targets.max().item())) + 1
         k = min(self.knn_k, gallery_features.size(0))
 
+        # Run similarity and voting on the model's accelerator device when present
+        param = next(self.trainable_module.parameters(), None)
+        if param is not None and param.device.type not in ('cpu', 'meta'):
+            device = param.device
+        else:
+            device = torch.device('cpu')
+
+        gallery_features = gallery_features.to(device=device, dtype=torch.float32)
+        gallery_targets = gallery_targets.to(device=device, dtype=torch.long)
+
         # Process in chunks to avoid OOM
         chunk_size = 256
         correct = 0
 
         for i in range(0, num_query, chunk_size):
-            chunk_features = query_features[i:i + chunk_size]
-            chunk_targets = query_targets[i:i + chunk_size]
+            chunk_features = query_features[i:i + chunk_size].to(device=device, dtype=torch.float32)
+            chunk_targets = query_targets[i:i + chunk_size].to(device=device, dtype=torch.long)
 
             # Compute similarities [chunk_size, N_gallery]
             sim = chunk_features @ gallery_features.t()
@@ -551,10 +578,8 @@ class SSLEvalTask(EvalTask):
             weights = (sim_topk / self.knn_temperature).softmax(dim=1)
 
             # Aggregate votes per class
-            votes = torch.zeros(chunk_features.size(0), num_classes)
-            for c in range(num_classes):
-                mask = (neighbor_labels == c).float()
-                votes[:, c] = (weights * mask).sum(dim=1)
+            votes = torch.zeros(chunk_features.size(0), num_classes, device=device, dtype=weights.dtype)
+            votes.scatter_add_(1, neighbor_labels, weights)
 
             # Predict class with most votes
             predictions = votes.argmax(dim=1)

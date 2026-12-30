@@ -151,3 +151,81 @@ def test_vit_set_input_size_rect_same_tokens():
     assert encoder.patch_embed.grid_size == (8, 16)
     assert not encoder.pos_embed.requires_grad
     assert not torch.equal(prev, encoder.pos_embed)
+
+
+@pytest.mark.parametrize('name', [
+    'resnet18',
+    'vit_tiny_patch16_224',
+    'deit_tiny_distilled_patch16_224',
+    'qwen3_vit_88m',
+])
+def test_local_checkpoint_loads_native_classifier_and_encoder(name, tmp_path):
+    kwargs = dict(depth=1, img_size=32) if 'vit' in name or 'deit' in name else {}
+    src = timme.create_model(name, num_classes=10, **kwargs)
+    ckpt = tmp_path / f'{name}.pth.tar'
+    torch.save({'state_dict': src.state_dict()}, ckpt)
+
+    # Same num_classes: encoder and head both restored exactly
+    dst_same = timme.create_model(name, num_classes=10, checkpoint_path=str(ckpt), **kwargs)
+    for k, v in src.state_dict().items():
+        torch.testing.assert_close(dst_same.state_dict()[k], v)
+
+    # Different num_classes: encoder restored, mismatched head skipped cleanly
+    dst_diff = timme.create_model(name, num_classes=5, checkpoint_path=str(ckpt), **kwargs)
+    for k, v in src.encoder.state_dict().items():
+        torch.testing.assert_close(dst_diff.encoder.state_dict()[k], v)
+
+    # num_classes=0: encoder restored cleanly
+    dst_zero = timme.create_model(name, num_classes=0, checkpoint_path=str(ckpt), **kwargs)
+    for k, v in src.encoder.state_dict().items():
+        torch.testing.assert_close(dst_zero.encoder.state_dict()[k], v)
+
+    # Bare encoder load from classifier checkpoint
+    enc = timme.create_encoder(name, checkpoint_path=str(ckpt), **kwargs)
+    for k, v in src.encoder.state_dict().items():
+        torch.testing.assert_close(enc.state_dict()[k], v)
+
+
+def test_local_checkpoint_loads_ssl_task_and_timm_flat(tmp_path):
+    from timme.task import IBOTTask, MAETask, NEPATask
+
+    # SSL task checkpoint -> both create_encoder and create_model (fine-tuning)
+    for label, make_task, mask_token in [
+        ('nepa', lambda e: NEPATask(e, verbose=False), False),
+        ('mae', lambda e: MAETask(e, decoder_dim=32, decoder_depth=1, decoder_heads=2, verbose=False), False),
+        ('ibot', lambda e: IBOTTask(e, hidden_dim=32, out_dim=32, verbose=False), True),
+    ]:
+        enc = timme.create_encoder(
+            'vit_tiny_patch16_224', depth=1, embed_dim=64, num_heads=4, img_size=32, mask_token=mask_token,
+        )
+        task = make_task(enc)
+        ckpt = tmp_path / f'{label}.pth.tar'
+        torch.save(task.get_checkpoint_state(), ckpt)
+
+        enc_loaded = timme.create_encoder(
+            'vit_tiny_patch16_224', depth=1, embed_dim=64, num_heads=4, img_size=32, checkpoint_path=str(ckpt),
+        )
+        for k, v in enc_loaded.state_dict().items():
+            torch.testing.assert_close(v, enc.state_dict()[k])
+
+        cls_loaded = timme.create_model(
+            'vit_tiny_patch16_224', depth=1, embed_dim=64, num_heads=4, img_size=32,
+            num_classes=7, checkpoint_path=str(ckpt),
+        )
+        for k, v in cls_loaded.encoder.state_dict().items():
+            torch.testing.assert_close(v, enc.state_dict()[k])
+
+    # Upstream flat timm checkpoint still loads cleanly into both classifier and encoder
+    timm_rn18 = timm.create_model('resnet18', num_classes=10)
+    timm_ckpt = tmp_path / 'timm_rn18.pth'
+    torch.save(timm_rn18.state_dict(), timm_ckpt)
+    cls_rn18 = timme.create_model('resnet18', num_classes=10, checkpoint_path=str(timm_ckpt))
+    torch.testing.assert_close(cls_rn18.encoder.conv1.weight, timm_rn18.conv1.weight)
+    torch.testing.assert_close(cls_rn18.head.fc.weight, timm_rn18.fc.weight)
+
+
+def test_top_level_exports_match_models_package():
+    import timme.models as models_pkg
+
+    for name in models_pkg.__all__:
+        assert hasattr(timme, name), f'timme missing top-level export {name}'

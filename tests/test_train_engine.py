@@ -332,3 +332,48 @@ def test_resolve_end_epoch():
 def test_scheduled_epochs():
     assert scheduled_epochs(SchedulerConfig(epochs=100, warmup_epochs=5, cooldown_epochs=3)) == 108
     assert scheduled_epochs(SchedulerConfig(sched='wsd', epochs=43, decay_epochs=8, warmup_epochs=5)) == 48
+
+
+def _cls_eval_dist_worker(rank, world_size, init_file, result_file):
+    import torch.distributed as dist
+
+    from timme.task.eval_task import ClassificationEvalTask
+
+    dist.init_process_group('gloo', init_method=f'file://{init_file}', rank=rank, world_size=world_size)
+    try:
+        eval_task = ClassificationEvalTask(nn.Identity(), topk=(1, 2))
+        if rank == 0:
+            # 2 samples, both top-1 correct
+            logits = torch.tensor([[5.0, 0.0, 0.0], [0.0, 5.0, 0.0]])
+            targets = torch.tensor([0, 1])
+        else:
+            # 4 samples, none top-1 correct, 2 top-2 correct
+            logits = torch.tensor([
+                [5.0, 2.0, 0.0],
+                [5.0, 2.0, 0.0],
+                [5.0, 0.0, 2.0],
+                [5.0, 0.0, 2.0],
+            ])
+            targets = torch.tensor([1, 1, 1, 1])
+        eval_task(logits, targets)
+        metrics = eval_task.compute_metrics()
+        if rank == 0:
+            torch.save(metrics, result_file)
+    finally:
+        dist.destroy_process_group()
+
+
+def test_classification_eval_task_reduces_across_ranks(tmp_path):
+    import torch.multiprocessing as mp
+
+    result_file = str(tmp_path / 'cls_eval_result.pt')
+    mp.spawn(
+        _cls_eval_dist_worker,
+        args=(2, str(tmp_path / 'init'), result_file),
+        nprocs=2,
+        join=True,
+    )
+    metrics = torch.load(result_file)
+    assert metrics['eval_samples'] == 6.0
+    assert metrics['acc1'] == pytest.approx(100.0 * 2.0 / 6.0)
+    assert metrics['acc2'] == pytest.approx(100.0 * 4.0 / 6.0)

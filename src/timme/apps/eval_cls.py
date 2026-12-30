@@ -151,8 +151,8 @@ parser.add_argument(
     '--model',
     '-m',
     metavar='NAME',
-    default='dpn92',
-    help='model architecture (default: dpn92)',
+    default='resnet50',
+    help='model architecture (default: resnet50)',
 )
 parser.add_argument(
     '--pretrained',
