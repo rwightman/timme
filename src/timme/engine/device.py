@@ -107,7 +107,6 @@ def setup_device(cfg: DeviceConfig, seed: int = 42) -> DeviceEnv:
     args.world_size = 1
     args.rank = 0
     args.local_rank = cfg.local_rank
-    args.dist_backend = 'nccl'
     args.dist_url = 'env://'
     args.distributed = False
 

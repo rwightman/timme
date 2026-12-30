@@ -77,7 +77,7 @@ def prepare_training(
         # DDP syncs buffers by default. The explicit broadcast_buffers argument is deprecated in torch 2.16.
         ddp_kwargs = dict(broadcast_buffers=False) if cfg.device.no_ddp_bb else {}
         task.prepare_distributed(
-            device_ids=[device_env.device],
+            device_ids=None if device_env.device.type == 'cpu' else [device_env.device],
             gradient_as_bucket_view=True,
             **ddp_kwargs,
         )

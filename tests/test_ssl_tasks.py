@@ -287,7 +287,9 @@ def test_nepa_grad_checkpointing_on_causal_path(monkeypatch):
     encoder = timme.create_encoder('vit_tiny_patch16_224', img_size=32)
     task = NEPATask(encoder, shift=True, verbose=False)
     x = torch.randn(2, 3, 32, 32)
-    ref = task(x)['loss']
+    result = task(x)
+    assert not result['target_embeddings'].requires_grad
+    ref = result['loss']
 
     calls = []
     orig_checkpoint = nepa.checkpoint
