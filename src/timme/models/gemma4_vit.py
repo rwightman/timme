@@ -384,7 +384,7 @@ class Gemma4Vit(AttentionEncoder):
             x: Union[torch.Tensor, Dict[str, torch.Tensor]],
             indices: Optional[Union[int, List[int]]] = None,
             return_prefix_tokens: bool = False,
-            norm: bool = False,
+            norm: Union[bool, str] = False,
             stop_early: bool = False,
             output_fmt: str = 'NCHW',
             intermediates_only: bool = False,
@@ -394,8 +394,8 @@ class Gemma4Vit(AttentionEncoder):
     ) -> Union[List[torch.Tensor], Tuple[torch.Tensor, List[torch.Tensor]], Dict[str, Any]]:
         """Block-level intermediate features (pre-pool patch tokens).
 
-        ``norm`` is accepted for API symmetry but is a no-op — Gemma4 has no
-        final transformer norm (the sandwich blocks norm internally).
+        ``norm='next'`` uses the next block's input norm, ``'layer'`` uses non-affine LayerNorm.
+        Gemma4 has no final transformer norm, so 'final' and 'next' on the last block return raw tokens.
 
         With ``output_dict=True`` returns a dict matching the NaFlexVit intermediates contract:
         ``image_intermediates`` (+ ``image_features`` unless ``intermediates_only``) and ``patch_valid``
@@ -417,7 +417,7 @@ class Gemma4Vit(AttentionEncoder):
 
         def _cb(i: int, y: torch.Tensor) -> None:
             if i in take_indices:
-                intermediates.append(y)
+                intermediates.append(self._norm_intermediate(y, i, norm))
 
         max_block_index = max_index if (stop_early and not torch.jit.is_scripting()) else None
         x = self._encode(

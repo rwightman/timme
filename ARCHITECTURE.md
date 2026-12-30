@@ -54,6 +54,30 @@ returns a dictionary and the classifier passes `patches` and `patch_valid` to th
 pools its own inputs. For example, distilled DeiT selects the class and distillation tokens separately.
 Distilled training returns both predictions and evaluation averages them.
 
+### Intermediate norms
+
+Transformer encoders accept a normalization mode for `forward_intermediates`. For example, to
+read the fourth block of a causally trained ViT at the input to the fifth block's attention, use
+
+```python
+patches = encoder.forward_intermediates(
+    images, indices=[3], norm='next', is_causal=True, output_fmt='NLC',
+    intermediates_only=True, stop_early=True,
+)[0]
+embedding = torch.nn.functional.normalize(patches.float().mean(dim=1), dim=-1)
+```
+
+| `norm` | Applied to each selected block output before separating prefix tokens |
+|---|---|
+| `False` or `'none'` | Raw output (default) |
+| `True` or `'final'` | Encoder's final norm, if present |
+| `'layer'` | LayerNorm without learned scale or bias |
+| `'next'` | Next block's input norm, falling back to the encoder's final norm at the last block |
+
+`'next'` requires pre-norm blocks. It reads the original block list even when `stop_early=True`,
+so the next block's attention and MLP never need to run. With no final norm the last block returns
+raw tokens. These modes leave the residual stream and the final feature path unchanged.
+
 ## From a checkpoint to model weights
 
 **Upstream timm weights.** The factory unwraps the state dict, removes DDP and compile wrappers,

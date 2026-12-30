@@ -306,7 +306,7 @@ class Qwen3Vit(AttentionEncoder):
             x: torch.Tensor,
             indices: Optional[Union[int, List[int]]] = None,
             return_prefix_tokens: bool = False,
-            norm: bool = False,
+            norm: Union[bool, str] = False,
             stop_early: bool = False,
             output_fmt: str = 'NCHW',
             intermediates_only: bool = False,
@@ -314,9 +314,9 @@ class Qwen3Vit(AttentionEncoder):
     ) -> Union[List[torch.Tensor], Tuple[torch.Tensor, List[torch.Tensor]], Dict[str, Any]]:
         """Block-level intermediate features (patch tokens).
 
-        ``return_prefix_tokens`` and ``norm`` are accepted for API symmetry but are
-        no-ops — there are no prefix tokens and no final norm. The final features
-        are the pooled ``forward()`` output.
+        ``norm='next'`` uses the next block's input norm, ``'layer'`` uses non-affine LayerNorm.
+        There are no prefix tokens or final norm. 'final' and 'next' on the last block return raw tokens.
+        The final features are the pooled ``forward()`` output.
         """
         assert output_fmt in ('NCHW', 'NLC'), 'Output format must be one of NCHW or NLC.'
         reshape = output_fmt == 'NCHW'
@@ -333,7 +333,7 @@ class Qwen3Vit(AttentionEncoder):
         for i, blk in enumerate(blocks):
             x = self._run_block(blk, x, rope)
             if i in take_indices:
-                intermediates.append(x)
+                intermediates.append(self._norm_intermediate(x, i, norm))
 
         if reshape:
             intermediates = [y.reshape(B, H, W, -1).permute(0, 3, 1, 2).contiguous() for y in intermediates]
