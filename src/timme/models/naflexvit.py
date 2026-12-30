@@ -724,7 +724,7 @@ class NaFlexVit(AttentionEncoder):
             self,
             embeds: Dict[str, Any],
             take_indices: Optional[List[int]] = None,
-            norm: bool = False,
+            norm: Union[bool, str] = False,
             stop_at: Optional[int] = None,
             intermediates_only: bool = False,
     ) -> Tuple[torch.Tensor, List[torch.Tensor]]:
@@ -749,7 +749,7 @@ class NaFlexVit(AttentionEncoder):
             else:
                 x = block(x, **kwargs)
             if take_indices is not None and i in take_indices:
-                y = self.norm(x) if norm else x
+                y = self._norm_intermediate(x, i, norm)
                 intermediates.append(layers.unpack_tokens(y, meta) if meta is not None else y)
             if stop_at is not None and i == stop_at:
                 break
@@ -813,7 +813,7 @@ class NaFlexVit(AttentionEncoder):
             x: Union[torch.Tensor, Dict[str, torch.Tensor]],
             indices: Optional[Union[int, List[int]]] = None,
             return_prefix_tokens: bool = False,
-            norm: bool = False,
+            norm: Union[bool, str] = False,
             stop_early: bool = False,
             output_fmt: str = 'NCHW',
             intermediates_only: bool = False,
@@ -825,6 +825,9 @@ class NaFlexVit(AttentionEncoder):
             keep_indices: Optional[torch.Tensor] = None,
     ) -> Union[List[torch.Tensor], Tuple[torch.Tensor, List[torch.Tensor]], Dict[str, Any]]:
         """Intermediate-feature extraction with optional NaFlex inputs.
+
+        ``norm`` selects raw tokens (False/'none'), final norm (True/'final'), non-affine LayerNorm
+        ('layer') or the next block's input norm ('next', final norm for the last block).
 
         NaFlex inputs (a dict, or pre-patchified patches with ``patch_coord``) support NLC output only, since
         per-sample grids vary and a single spatial reshape is undefined. With ``output_dict=True`` the result

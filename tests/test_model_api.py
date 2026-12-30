@@ -267,3 +267,40 @@ def test_encoder_safetensors(tmp_path):
     safetensors.save_file(encoder.state_dict(), path)
     loaded = timme.create_encoder(name, depth=1, img_size=32, checkpoint_path=path, checkpoint_use_ema=True)
     torch.testing.assert_close(loaded.state_dict(), encoder.state_dict())
+
+
+@pytest.mark.parametrize('name,kwargs', [
+    ('vit_tiny_patch16_224', dict(img_size=96)),
+    ('deit_tiny_distilled_patch16_224', dict(img_size=96)),
+    ('vit_small_patch16_dinov3', dict(img_size=96)),
+    ('naflexvit_base_patch16_map', dict(img_size=96)),
+    ('qwen3_vit_88m', dict(patch_size=16, pos_embed_grid_size=4)),
+    ('deepseek_vit_412m', dict(patch_size=16)),
+    ('gemma4_vit_167m', dict(patch_size=16, head_dim=16, intermediate_size=128, position_embedding_size=16)),
+])
+@torch.no_grad()
+def test_intermediate_norms(name: str, kwargs: dict):
+    encoder = timme.create_encoder(name, depth=2, embed_dim=64, num_heads=4, **kwargs).eval()
+    encoder.blocks[1].norm1.weight.uniform_(0.1, 0.9)
+    images = torch.randn(2, 3, 96, 96)
+    opts = dict(indices=[0, -1], output_fmt='NLC', intermediates_only=True)
+    raw = encoder.forward_intermediates(images, **opts)
+    final = encoder.forward_intermediates(images, norm=True, **opts)
+    torch.testing.assert_close(encoder.forward_intermediates(images, norm='none', **opts), raw)
+    torch.testing.assert_close(encoder.forward_intermediates(images, norm='final', **opts), final)
+    first, last = encoder.forward_intermediates(images, norm='next', **opts)
+    torch.testing.assert_close(first, encoder.blocks[1].norm1(raw[0]))
+    expected_last = encoder.norm(raw[-1]) if hasattr(encoder, 'norm') else raw[-1]
+    torch.testing.assert_close(last, expected_last)
+    torch.testing.assert_close(final[-1], expected_last)
+    layer = encoder.forward_intermediates(images, norm='layer', **opts)
+    torch.testing.assert_close(layer[0], torch.nn.functional.layer_norm(raw[0], (64,)))
+
+
+def test_intermediate_norm_errors():
+    encoder = timme.create_encoder('eva02_tiny_patch14_224', img_size=28, depth=2, use_post_norm=True)
+    images = torch.randn(1, 3, 28, 28)
+    with pytest.raises(ValueError, match='pre-norm'):
+        encoder.forward_intermediates(images, norm='next')
+    with pytest.raises(ValueError, match='Unknown intermediate norm'):
+        encoder.forward_intermediates(images, norm='invalid')

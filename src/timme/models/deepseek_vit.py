@@ -297,7 +297,7 @@ class DeepseekVit(AttentionEncoder):
             x: torch.Tensor,
             indices: Optional[Union[int, List[int]]] = None,
             return_prefix_tokens: bool = False,
-            norm: bool = False,
+            norm: Union[bool, str] = False,
             stop_early: bool = False,
             output_fmt: str = 'NCHW',
             intermediates_only: bool = False,
@@ -305,7 +305,8 @@ class DeepseekVit(AttentionEncoder):
     ) -> Union[List[torch.Tensor], Tuple[torch.Tensor, List[torch.Tensor]], Dict[str, Any]]:
         """Block-level intermediate features (patch tokens).
 
-        ``norm`` applies the final encoder norm to the intermediates.
+        ``norm`` selects raw tokens (False/'none'), final norm (True/'final'), non-affine LayerNorm
+        ('layer') or the next block's input norm ('next', final norm for the last block).
         ``return_prefix_tokens`` is a no-op (no prefix tokens). The final features
         are the pooled ``forward()`` output.
         """
@@ -324,7 +325,7 @@ class DeepseekVit(AttentionEncoder):
         for i, blk in enumerate(blocks):
             x = self._run_block(blk, x, rope)
             if i in take_indices:
-                intermediates.append(self.norm(x) if norm else x)
+                intermediates.append(self._norm_intermediate(x, i, norm))
 
         if reshape:
             intermediates = [y.reshape(B, H, W, -1).permute(0, 3, 1, 2).contiguous() for y in intermediates]

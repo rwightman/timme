@@ -1,4 +1,4 @@
-"""Attention selection shared by transformer encoders."""
+"""Attention selection and intermediate features shared by transformer encoders."""
 
 from inspect import signature
 from typing import Callable, Dict, Optional, Type, Union
@@ -56,6 +56,32 @@ def resolve_attention(
 
 class AttentionEncoder(ImageEncoder):
     """Switch transformer backends without changing parameters or checkpoint keys."""
+
+    def _norm_intermediate(self, x: torch.Tensor, index: int, norm: Union[bool, str]) -> torch.Tensor:
+        """Normalize a block readout without changing the residual stream."""
+        if norm is False or norm == 'none':
+            return x
+        if norm is True or norm == 'final' or (norm == 'next' and index == len(self.blocks) - 1):
+            final_norm = getattr(self, 'norm', None)
+            return final_norm(x) if final_norm is not None else x
+        if norm == 'layer':
+            return torch.nn.functional.layer_norm(x, (x.shape[-1],))
+        if norm != 'next':
+            raise ValueError(f"Unknown intermediate norm {norm!r}, expected 'none', 'layer', 'final' or 'next'.")
+
+        # Look up the original block even if stop_early truncated the forward pass.
+        block = self.blocks[index + 1]
+        if getattr(self.cfg, 'use_post_norm', False) or not hasattr(block, 'norm1'):
+            raise ValueError("norm='next' requires a pre-norm block with an input norm.")
+        if not hasattr(block, 'unshard'):
+            return block.norm1(x)
+
+        # Calling norm1 directly bypasses the FSDP2 block's forward hooks.
+        block.unshard()
+        try:
+            return block.norm1(x)
+        finally:
+            block.reshard()
 
     def _resolve_backend(self, backend: Optional[str]) -> str:
         return resolve_backend(backend)

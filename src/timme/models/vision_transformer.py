@@ -484,7 +484,7 @@ class VisionTransformer(AttentionEncoder):
             x: torch.Tensor,
             indices: Optional[Union[int, List[int]]] = None,
             return_prefix_tokens: bool = False,
-            norm: bool = False,
+            norm: Union[bool, str] = False,
             stop_early: bool = False,
             output_fmt: str = 'NCHW',
             intermediates_only: bool = False,
@@ -500,7 +500,8 @@ class VisionTransformer(AttentionEncoder):
             x: Input images.
             indices: Take last n blocks if int, all if None, select matching indices if sequence.
             return_prefix_tokens: Return both prefix and spatial intermediate tokens.
-            norm: Apply the final norm to all intermediates.
+            norm: False/'none' for raw tokens, True/'final' for the encoder norm, 'layer' for non-affine
+                LayerNorm, or 'next' for the next block's input norm (encoder norm at the last block).
             stop_early: Stop iterating over blocks when the last desired intermediate is hit.
             output_fmt: Shape of intermediate feature outputs, 'NCHW' or 'NLC'.
             intermediates_only: Only return intermediate features.
@@ -539,7 +540,7 @@ class VisionTransformer(AttentionEncoder):
             else:
                 x = blk(x)
             if i in take_indices:
-                intermediates.append(self.norm(x) if norm else x)
+                intermediates.append(self._norm_intermediate(x, i, norm))
 
         # Split prefix tokens from spatial tokens
         if self.num_prefix_tokens:
