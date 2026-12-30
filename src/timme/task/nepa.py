@@ -550,7 +550,8 @@ class NEPATrainableModule(nn.Module):
 
         output = {
             'output_embeddings': output_embeddings,
-            'target_embeddings': target_embeddings,
+            # Stop gradients before returning the patch view so FSDP2 only hooks predictions.
+            'target_embeddings': target_embeddings.detach(),
         }
 
         if self.pixel_decoder is not None:
