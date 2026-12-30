@@ -324,3 +324,44 @@ def test_opt_foreach_passthrough():
     cfg.optimizer.opt_foreach = False
     optimizer = create_train_optimizer(nn.Linear(2, 2), cfg.optimizer, _cpu_device_env(), batch_size=8)
     assert optimizer.defaults['foreach'] is False
+
+
+@pytest.mark.parametrize('ssl', [False, True])
+def test_train_checkpoint_ranking(image_folder, tmp_path, ssl):
+    import csv
+
+    from timme.apps.train_cls import train_cls
+    from timme.apps.train_ssl import train_ssl
+
+    cfg = TrainConfig()
+    cfg.device.device = 'cpu'
+    cfg.model.model = 'vit_tiny_patch16_224'
+    cfg.model.model_kwargs = dict(depth=1, embed_dim=32, num_heads=2)
+    cfg.model.num_classes = 2
+    cfg.model.img_size = 32
+    cfg.scheduler.epochs = 2
+    cfg.scheduler.warmup_epochs = 0
+    cfg.loader.batch_size = 16
+    cfg.loader.workers = 0
+    cfg.loader.prefetcher = False
+    cfg.data.path = image_folder
+    cfg.misc.output = str(tmp_path)
+    cfg.misc.experiment = 'ranking'
+    if ssl:
+        cfg.ssl.ssl_method = 'nepa'
+        cfg.ssl.ssl_eval_metric = 'knn'
+        cfg.ssl.eval_data.probe.split = 'train'
+        cfg.ssl.ssl_eval_interval = 1
+        cfg.misc.val_interval = 2
+        best = train_ssl(cfg)
+    else:
+        cfg.data.val.split = ''
+        best = train_cls(cfg)
+
+    with open(tmp_path / 'ranking' / 'summary.csv') as f:
+        rows = list(csv.DictReader(f))
+    assert len(rows) == 2
+    if ssl:
+        assert best == max(float(row['eval_knn_acc']) for row in rows)
+    else:
+        assert best == min(float(row['train_loss']) for row in rows)
