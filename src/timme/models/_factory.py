@@ -33,6 +33,7 @@ import torch
 import torch.nn as nn
 
 from timm.models._builder import load_pretrained
+from timm.models._helpers import load_state_dict as load_checkpoint_state_dict
 from timm.models._registry import get_pretrained_cfg, split_model_name_tag
 
 from ..arch import ImageEncoder, ImageClassifier, WeightLayout, clean_state_dict, remap_state_dict
@@ -238,11 +239,42 @@ def _adjust_pretrained_cfg(
     return out
 
 
+def _apply_family_filter(
+        entry: _FamilyEntry,
+        state_dict: Dict[str, torch.Tensor],
+        model: nn.Module,
+) -> Dict[str, torch.Tensor]:
+    if entry.checkpoint_filter_fn is None:
+        return state_dict
+    try:
+        return entry.checkpoint_filter_fn(state_dict, model)
+    except TypeError:
+        return entry.checkpoint_filter_fn(state_dict)
+
+
+def _strip_task_prefix(
+        state_dict: Dict[str, torch.Tensor],
+        model_keys: set[str],
+        encoder_keys: set[str],
+) -> Dict[str, torch.Tensor]:
+    """Unwrap timme TrainingTask / SSL wrapper prefixes when they wrap known encoder/model keys."""
+    for prefix in ('trainable_module.model.', 'trainable_module.', 'model.'):
+        if not any(k.startswith(prefix) for k in state_dict):
+            continue
+        stripped = {k[len(prefix):]: v for k, v in state_dict.items() if k.startswith(prefix)}
+        if any(k in model_keys or k in encoder_keys or k.startswith('encoder.') for k in stripped):
+            return stripped
+    return state_dict
+
+
 def _make_filter_fn(entry: _FamilyEntry, target: str = 'classifier') -> Callable:
-    """Build a filter_fn for timm.load_pretrained that:
-    1. unwraps container state dicts
-    2. applies the family's timm1 checkpoint_filter_fn
-    3. applies timme remap_state_dict to split encoder/head namespaces
+    """Build a filter_fn for timm.load_pretrained that handles both upstream timm and native timme checkpoints.
+
+    1. Unwraps container state dicts and removes DDP / torch.compile wrappers.
+    2. Unwraps native timme task prefixes (e.g. SSL ``model.*``) and detects native ``encoder.*`` / ``head.*``
+       classifier checkpoints without re-remapping already-namespaced head keys.
+    3. Applies the family's checkpoint_filter_fn (pos_embed resize, mask_token handling, etc.).
+    4. Applies timme remap_state_dict for flat upstream checkpoints.
     """
 
     def _filter(state_dict, model):
@@ -252,11 +284,31 @@ def _make_filter_fn(entry: _FamilyEntry, target: str = 'classifier') -> Callable
                     state_dict = state_dict[k]
                     break
             state_dict = clean_state_dict(state_dict)
-        if entry.checkpoint_filter_fn is not None:
-            try:
-                state_dict = entry.checkpoint_filter_fn(state_dict, model)
-            except TypeError:
-                state_dict = entry.checkpoint_filter_fn(state_dict)
+
+        encoder = getattr(model, 'encoder', model)
+        model_keys = set(model.state_dict().keys())
+        encoder_keys = set(encoder.state_dict().keys())
+        state_dict = _strip_task_prefix(state_dict, model_keys, encoder_keys)
+
+        enc_keys = [k for k in state_dict if k.startswith('encoder.')]
+        if enc_keys:
+            enc_sd = {k[len('encoder.'):]: state_dict[k] for k in enc_keys}
+            if any(k in encoder_keys for k in enc_sd):
+                enc_sd = _apply_family_filter(entry, enc_sd, encoder)
+                if target == 'encoder':
+                    return enc_sd
+                out = {f'encoder.{k}': v for k, v in enc_sd.items()}
+                non_enc_sd = {k: v for k, v in state_dict.items() if not k.startswith('encoder.')}
+                if non_enc_sd:
+                    if all(k in model_keys for k in non_enc_sd):
+                        out.update(non_enc_sd)
+                    else:
+                        remapped_head = remap_state_dict(non_enc_sd, entry.weight_layout, target='classifier')
+                        out.update({k: v for k, v in remapped_head.items() if k in model_keys})
+                        out.update({k: v for k, v in non_enc_sd.items() if k in model_keys and k not in out})
+                return out
+
+        state_dict = _apply_family_filter(entry, state_dict, model)
         return remap_state_dict(state_dict, entry.weight_layout, target=target)
 
     return _filter
@@ -282,10 +334,21 @@ def _apply_local_checkpoint(
         path: str,
         target: str = 'classifier',
 ) -> None:
-    """Load a local checkpoint through the same filter chain as pretrained."""
-    sd = torch.load(path, map_location='cpu')
+    """Load a local checkpoint (timm or native timme) through the filter chain."""
+    try:
+        sd = load_checkpoint_state_dict(path, use_ema=False, device='cpu', weights_only=True)
+    except Exception:
+        sd = load_checkpoint_state_dict(path, use_ema=False, device='cpu', weights_only=False)
     filter_fn = _make_filter_fn(entry, target=target)
     sd = filter_fn(sd, model)
+    if target == 'classifier':
+        model_sd = model.state_dict()
+        # Drop head weights with mismatched class count when initializing a classifier from another checkpoint.
+        sd = {
+            k: v
+            for k, v in sd.items()
+            if not (k.startswith(('head.', 'head_dist.')) and k in model_sd and v.shape != model_sd[k].shape)
+        }
     result = model.load_state_dict(sd, strict=False)
     if result.missing_keys:
         print(f'[timme] missing keys on local checkpoint load: {result.missing_keys[:5]}...')

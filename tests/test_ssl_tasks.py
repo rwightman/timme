@@ -7,7 +7,7 @@ import torch.distributed as dist
 import torch.multiprocessing as mp
 
 import timme
-from timme.apps.eval_knn import extract_features
+from timme.apps.eval_knn import extract_features, parser as eval_knn_parser, select_checkpoint_state_dict
 from timme.data import MultiCropCollator, MultiCropTransform, patchify_image
 from timme.engine.config import TrainConfig
 from timme.engine.data import resolve_local_crop_size
@@ -412,3 +412,57 @@ def test_validate_knn_reduces_across_ranks():
         metrics = torch.load(result_file)
     assert metrics['eval_samples'] == 6
     assert metrics['knn_acc'] == pytest.approx(50.0)
+
+
+def test_ssl_eval_task_knn_vectorized_matches_reference():
+    torch.manual_seed(0)
+    gallery_f = torch.nn.functional.normalize(torch.randn(50, 16), dim=1)
+    gallery_y = torch.randint(0, 7, (50,))
+    query_f = torch.nn.functional.normalize(torch.randn(30, 16), dim=1)
+    query_y = torch.randint(0, 7, (30,))
+
+    # Reference weighted k-NN
+    k, temp = 5, 0.07
+    sim = query_f @ gallery_f.t()
+    sim_topk, idx_topk = sim.topk(k, dim=1)
+    weights = (sim_topk / temp).softmax(dim=1)
+    neighbor_y = gallery_y[idx_topk]
+    votes = torch.zeros(query_f.size(0), 7)
+    for c in range(7):
+        votes[:, c] = (weights * (neighbor_y == c).float()).sum(dim=1)
+    expected_acc = 100.0 * (votes.argmax(dim=1) == query_y).float().mean().item()
+
+    eval_task = SSLEvalTask(torch.nn.Linear(16, 16), pool=None, knn_k=k, knn_temperature=temp)
+    assert eval_task._compute_knn(gallery_f, gallery_y, query_f, query_y) == pytest.approx(expected_acc)
+    if torch.cuda.is_available():
+        eval_task_cuda = SSLEvalTask(torch.nn.Linear(16, 16).cuda(), pool=None, knn_k=k, knn_temperature=temp)
+        assert eval_task_cuda._compute_knn(gallery_f, gallery_y, query_f, query_y) == pytest.approx(expected_acc)
+
+
+def test_eval_knn_cli_data_args_and_ema_selection():
+    args = eval_knn_parser.parse_args([
+        '--model', 'vit_large_patch16_dinov3_qkvb',
+        '--img-size', '224',
+        '--mean', '0.5', '0.5', '0.5',
+        '--std', '0.5', '0.5', '0.5',
+        '--crop-pct', '1.0',
+        '--crop-mode', 'center',
+        '--interpolation', 'bicubic',
+        '--use-ema',
+        '--causal',
+    ])
+    assert args.img_size == 224
+    assert args.mean == [0.5, 0.5, 0.5]
+    assert args.std == [0.5, 0.5, 0.5]
+    assert args.crop_pct == 1.0
+    assert args.crop_mode == 'center'
+    assert args.interpolation == 'bicubic'
+    assert args.use_ema is True
+    assert args.causal is True
+
+    reg = {'w': torch.tensor(1.0)}
+    ema = {'w': torch.tensor(2.0)}
+    ckpt = {'state_dict': reg, 'state_dict_ema': ema}
+    assert select_checkpoint_state_dict(ckpt, use_ema=False) is reg
+    assert select_checkpoint_state_dict(ckpt, use_ema=True) is ema
+    assert select_checkpoint_state_dict({'state_dict': reg}, use_ema=True) is reg

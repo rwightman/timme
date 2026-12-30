@@ -65,6 +65,16 @@ from .models import (
     EVA_CFGS,
     Gemma4VitCfg,
     GEMMA4_CFGS,
+    Qwen3VitCfg,
+    QWEN3_CFGS,
+    DeepseekVitCfg,
+    DEEPSEEK_CFGS,
+    CspNextCfg,
+    CSPNEXT_CFGS,
+    LCNetV2Cfg,
+    LCNETV2_CFGS,
+    IFormerCfg,
+    IFORMER_CFGS,
 )
 
 __version__ = '0.0.6'
