@@ -117,6 +117,13 @@ update. Revisit the rate when changing batch size. This recipe enables EMA and
 uses causal mean-pooled patch features for kNN. Pass `--causal` when evaluating
 the same encoder separately with `timme-eval-knn`.
 
+The last block predicts patch embeddings. Earlier blocks can be more useful for frozen k-NN.
+To monitor an intermediate representation, set `ssl.nepa_eval_layer` to a zero-based block
+index and `ssl.nepa_eval_norm` to `next`, `layer`, `none` or `final` (default).
+For example, `nepa_eval_layer: 3` and `nepa_eval_norm: next` use block 4 and the input norm
+of block 5. This affects k-NN checkpoint ranking, leaving the training loss unchanged.
+Use the [layer search example](../../README.md#evaluate-checkpoints) to choose the index per model.
+
 ## MAE
 
 [ViT-L/16 recipe](mae_vit_large_patch16.yaml) · [Reference training](https://github.com/facebookresearch/mae/blob/main/PRETRAIN.md)

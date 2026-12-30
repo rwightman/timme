@@ -465,6 +465,9 @@ def test_eval_knn_cli_data_args():
         '--interpolation', 'bicubic',
         '--use-ema',
         '--causal',
+        '--feature-layer', '3', '-2',
+        '--feature-norm', 'next',
+        '--amp', '--amp-dtype', 'bfloat16',
     ])
     assert args.img_size == 224
     assert args.mean == [0.5, 0.5, 0.5]
@@ -474,6 +477,9 @@ def test_eval_knn_cli_data_args():
     assert args.interpolation == 'bicubic'
     assert args.use_ema is True
     assert args.causal is True
+    assert args.feature_layer == [3, -2]
+    assert args.feature_norm == 'next'
+    assert args.amp and args.amp_dtype == 'bfloat16'
 
 
 @pytest.mark.parametrize('size_args', [
@@ -493,3 +499,61 @@ def test_eval_knn_grayscale(tmp_path, monkeypatch, size_args):
     ])
     # The console entry point must exit successfully, including when k exceeds the gallery size.
     assert eval_knn.main() is None
+
+
+@pytest.mark.parametrize('causal', [True, False])
+@torch.no_grad()
+def test_nepa_eval_layer(causal: bool):
+    encoder = timme.create_encoder('vit_small_patch16_dinov3', depth=3, img_size=32).eval()
+    encoder.blocks[1].norm1.weight.normal_()
+    images = torch.randn(3, 3, 32, 32)
+    task = NEPATask(encoder, eval_layer=0, eval_norm='next', eval_causal=causal, verbose=False)
+    task.setup_ema(decay=0.9)
+    encoder.blocks[1].norm1.bias.normal_()
+    for ema in (False, True):
+        evaluator = task.get_eval_task(use_ema=ema)
+        model = evaluator.model
+        raw = model.forward_intermediates(
+            images, indices=[0], output_fmt='NLC', intermediates_only=True, is_causal=causal,
+        )[0]
+        expected = model.blocks[1].norm1(raw).mean(1)
+        actual = evaluator(images, torch.arange(len(images)))['features']
+        torch.testing.assert_close(actual, torch.nn.functional.normalize(expected, dim=1))
+
+
+@torch.no_grad()
+def test_knn_layer_search_single_pass():
+    encoder = timme.create_encoder('vit_tiny_patch16_224', depth=3, img_size=32, reg_tokens=2).eval()
+    images = torch.randn(5, 3, 32, 32)
+    loader = torch.utils.data.DataLoader(torch.utils.data.TensorDataset(images, torch.arange(5)), batch_size=3)
+    calls = []
+    handles = [block.register_forward_hook(lambda *_: calls.append(1)) for block in encoder.blocks]
+    model = NEPAFeatureModel(encoder, prefix_bidirectional=True, layers=[-2, 0], norm='next')
+    multi, labels = extract_features(model, encoder, loader, torch.device('cpu'), feature_type='avg')
+    assert len(calls) == 2 * len(loader)
+    for handle in handles:
+        handle.remove()
+    assert model.layers == [0, 1]
+    assert multi.shape == (5, 2, encoder.embed_dim)
+    assert labels.tolist() == list(range(5))
+    for i in model.layers:
+        single = NEPAFeatureModel(encoder, prefix_bidirectional=True, layers=[i], norm='next')
+        features, _ = extract_features(single, encoder, loader, torch.device('cpu'), feature_type='avg')
+        torch.testing.assert_close(multi[:, i], features)
+
+
+def test_knn_layer_errors():
+    encoder = timme.create_encoder('vit_tiny_patch16_224', depth=2)
+    with pytest.raises(ValueError, match='Duplicate'):
+        NEPAFeatureModel(encoder, layers=[0, -2])
+    with pytest.raises(ValueError, match='feature layers'):
+        NEPATask(encoder, eval_layer=2)
+    with pytest.raises(ValueError, match='requires a feature layer'):
+        NEPATask(encoder, eval_norm='next')
+
+
+def test_knn_nonfinite_features():
+    encoder = torch.nn.Identity()
+    loader = [(torch.full((2, 4), float('nan')), torch.arange(2))]
+    with pytest.raises(ValueError, match='non-finite features'):
+        extract_features(encoder, encoder, loader, torch.device('cpu'))

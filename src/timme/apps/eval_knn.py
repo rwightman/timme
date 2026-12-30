@@ -207,6 +207,18 @@ parser.add_argument(
     'default: encoder default pool, avg with --causal',
 )
 parser.add_argument(
+    '--feature-layer',
+    type=int,
+    nargs='+',
+    help='zero-based transformer block indices (negative counts from end). Score multiple layers in one pass.',
+)
+parser.add_argument(
+    '--feature-norm',
+    default='final',
+    choices=['none', 'layer', 'final', 'next'],
+    help='intermediate norm: raw, non-affine LayerNorm, encoder norm, or next block input norm (final at last)',
+)
+parser.add_argument(
     '--causal',
     action='store_true',
     default=False,
@@ -263,6 +275,12 @@ parser.add_argument(
     help='use AMP for feature extraction',
 )
 parser.add_argument(
+    '--amp-dtype',
+    default='float16',
+    choices=['float16', 'bfloat16'],
+    help='lower precision dtype for --amp (default: float16)',
+)
+parser.add_argument(
     '--channels-last',
     action='store_true',
     default=False,
@@ -303,6 +321,7 @@ def extract_features(
         channels_last=False,
         log_interval=50,
         desc='Extracting',
+        amp_dtype: torch.dtype = torch.float16,
 ):
     """Extract features from a dataset.
 
@@ -316,16 +335,17 @@ def extract_features(
         channels_last: Use channels_last memory format
         log_interval: Log progress every N batches
         desc: Description for logging
+        amp_dtype: Autocast dtype when AMP is enabled
 
     Returns:
-        Tuple of (features, labels) tensors
+        Tuple of (features [N, D] or [N, layers, D] for a layer search, labels [N])
     """
     model.eval()
 
     all_features = []
     all_labels = []
 
-    amp_autocast = partial(torch.autocast, device_type=device.type, dtype=torch.float16) if amp else torch.no_grad
+    amp_autocast = partial(torch.autocast, device_type=device.type, dtype=amp_dtype) if amp else torch.no_grad
 
     num_batches = len(loader)
     num_samples = 0
@@ -341,14 +361,18 @@ def extract_features(
 
             with amp_autocast():
                 features = model(images)
-                if isinstance(features, (tuple, list)):
-                    features = features[0]
-                features = pool_features(features, encoder, feature_type)
+                if isinstance(features, list) and len(getattr(model, 'layers', ())) > 1:
+                    features = torch.stack([pool_features(f, encoder, feature_type) for f in features], dim=1)
+                else:
+                    if isinstance(features, (tuple, list)):
+                        features = features[0]
+                    features = pool_features(features, encoder, feature_type)
+                features = F.normalize(features.float(), dim=-1)
 
-                # L2 normalize features
-                features = F.normalize(features.float(), dim=1)
-
-            all_features.append(features.cpu())
+            features = features.cpu()
+            if not torch.isfinite(features).all():
+                raise ValueError(f'{desc}: non-finite features in batch {batch_idx}. Check weights and AMP dtype.')
+            all_features.append(features)
             all_labels.append(labels.cpu())
             num_samples += len(labels)
 
@@ -392,11 +416,17 @@ def main():
     if args.causal:
         # A causally trained encoder is out of distribution with bidirectional attention. The class token only
         # attends to itself under a causal mask, so default to average pooling.
-        feature_model = NEPAFeatureModel(model, causal=True, prefix_bidirectional=args.prefix_bidirectional)
+        feature_model = NEPAFeatureModel(
+            model, causal=True, prefix_bidirectional=args.prefix_bidirectional,
+            layers=args.feature_layer, norm=args.feature_norm,
+        )
         feature_type = feature_type or 'avg'
     else:
-        feature_model = FeatureEvalModel(model)
+        feature_model = FeatureEvalModel(model, layers=args.feature_layer, norm=args.feature_norm)
+    layers = feature_model.layers
     _logger.info(f"Feature pooling: {feature_type or 'encoder default'}, causal: {args.causal}")
+    if layers:
+        _logger.info(f'Feature layers: {layers}, norm: {args.feature_norm}')
 
     if args.torchcompile:
         feature_model = torch.compile(feature_model, backend=args.torchcompile, mode=args.torchcompile_mode)
@@ -436,6 +466,7 @@ def main():
         device,
         feature_type=feature_type,
         amp=args.amp,
+        amp_dtype=getattr(torch, args.amp_dtype),
         channels_last=args.channels_last,
         log_interval=args.log_interval,
         desc='Train',
@@ -450,6 +481,7 @@ def main():
         device,
         feature_type=feature_type,
         amp=args.amp,
+        amp_dtype=getattr(torch, args.amp_dtype),
         channels_last=args.channels_last,
         log_interval=args.log_interval,
         desc='Eval',
@@ -464,24 +496,28 @@ def main():
     if max(args.k) > len(train_labels):
         _logger.warning(f'Limiting k to the gallery size of {len(train_labels)}.')
     _logger.info(f'Running k-NN classification with k={args.k}...')
-    correct = knn_correct_counts(
-        train_features,
-        train_labels,
-        eval_features,
-        eval_labels,
-        k_values=args.k,
-        num_classes=num_classes,
-        device=device,
-        temperature=args.temperature if args.use_weighted else None,
-    )
+    best = {}
+    for i, layer in enumerate(layers or [None]):
+        correct = knn_correct_counts(
+            train_features[:, i] if len(layers) > 1 else train_features,
+            train_labels,
+            eval_features[:, i] if len(layers) > 1 else eval_features,
+            eval_labels,
+            k_values=args.k,
+            num_classes=num_classes,
+            device=device,
+            temperature=args.temperature if args.use_weighted else None,
+        )
 
-    # Report results
-    _logger.info('=' * 50)
-    _logger.info('k-NN Results:')
-    for k, count in sorted(correct.items()):
-        acc = 100.0 * count / len(eval_labels)
-        _logger.info(f'  k={k:3d}: {acc:.2f}%')
-    _logger.info('=' * 50)
+        label = f' (layer {layer})' if layer is not None else ''
+        _logger.info(f'k-NN Results{label}:')
+        for k, count in sorted(correct.items()):
+            acc = 100.0 * count / len(eval_labels)
+            _logger.info(f'  k={k:3d}: {acc:.2f}%')
+            if len(layers) > 1 and (k not in best or acc > best[k][0]):
+                best[k] = (acc, layer)
+    for k, (acc, layer) in best.items():
+        _logger.info(f'Best layer for k={k}: {layer} ({acc:.2f}%)')
 
 
 if __name__ == '__main__':

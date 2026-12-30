@@ -118,9 +118,9 @@ def _fsdp_worker(rank: int, directory: Path) -> None:
 
         # Native mixed precision must cast the fixed K bias with Q/V and gather the root for k-NN.
         encoder = timme.create_encoder(
-            'vit_large_patch16_dinov3_qkvb', depth=1, embed_dim=64, num_heads=4, qk_norm=True, img_size=32,
+            'vit_large_patch16_dinov3_qkvb', depth=2, embed_dim=64, num_heads=4, qk_norm=True, img_size=32,
         ).to(env.device)
-        nepa = NEPATask(encoder, device=env.device)
+        nepa = NEPATask(encoder, device=env.device, eval_layer=0, eval_norm='next')
         nepa.prepare_fsdp(param_dtype=torch.bfloat16)
         images = torch.randn(2, 3, 32, 32, device=env.device)
         nepa(images)['loss'].backward()
@@ -128,6 +128,9 @@ def _fsdp_worker(rank: int, directory: Path) -> None:
             assert dtype == torch.bfloat16
             features = eval_task(images.to(dtype), torch.arange(2, device=env.device))['features']
             assert features.isfinite().all()
+        assert hasattr(encoder.blocks[1].norm1.weight, 'to_local')
+        nepa.train()
+        nepa(images)['loss'].backward()
     finally:
         dist.destroy_process_group()
 

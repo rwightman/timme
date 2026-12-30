@@ -16,7 +16,7 @@ Optionally includes pixel-space prediction for hybrid embedding + pixel loss.
 """
 
 import logging
-from typing import Dict, Optional, Tuple, Type, Union
+from typing import Dict, List, Optional, Sequence, Tuple, Type, Union
 
 import torch
 import torch.nn as nn
@@ -26,7 +26,7 @@ from timm.layers import Mlp, GluMlp, SwiGLU, LayerScale, DropPath
 from timm.models._manipulate import checkpoint
 from timm.utils import unwrap_model
 from .task import TrainingTask
-from .eval_task import FeatureEvalModel, SSLEvalTask
+from .eval_task import FeatureEvalModel, SSLEvalTask, resolve_feature_layers
 
 _logger = logging.getLogger(__name__)
 
@@ -447,6 +447,8 @@ class NEPAFeatureModel(FeatureEvalModel):
         model: The timme ViT/EVA encoder (or classifier / wrapper with an encoder).
         causal: Use causal attention.
         prefix_bidirectional: Prefix tokens attend bidirectionally (match training).
+        layers: Optional zero-based block indices, returned in forward order.
+        norm: Normalization applied to the selected intermediates.
     """
 
     def __init__(
@@ -454,18 +456,25 @@ class NEPAFeatureModel(FeatureEvalModel):
             model: nn.Module,
             causal: bool = True,
             prefix_bidirectional: bool = False,
+            layers: Optional[Sequence[int]] = None,
+            norm: str = 'final',
     ):
-        super().__init__(model)
+        encoder = _resolve_encoder(model)
+        if not _is_supported_encoder(encoder):
+            raise ValueError('NEPA feature extraction requires a ViT/EVA-style encoder.')
+        super().__init__(encoder, layers=layers, norm=norm)
         self.causal = causal
         self.prefix_bidirectional = prefix_bidirectional
 
     @property
     def encoder(self) -> nn.Module:
-        return _resolve_encoder(self.model)
+        return self.model
 
-    def forward(self, input: torch.Tensor) -> torch.Tensor:
+    def forward(self, input: torch.Tensor) -> Union[torch.Tensor, List[torch.Tensor]]:
         encoder = self.encoder
         attn_mask, is_causal = build_attn_mask(encoder, input, self.causal, self.prefix_bidirectional)
+        if self.layers:
+            return self._intermediates(encoder, input, attn_mask=attn_mask, is_causal=is_causal)
         return forward_embeddings(encoder, input, attn_mask=attn_mask, is_causal=is_causal)[1]
 
 
@@ -592,6 +601,8 @@ class NEPATask(TrainingTask):
         device: Device for task components
         dtype: Data type for task components
         verbose: Whether to log task configuration
+        eval_layer: Optional zero-based block index for kNN, negative indices count from the end.
+        eval_norm: Intermediate normalization ('none', 'layer', 'final' or 'next').
 
     Example:
         >>> # Basic NEPA (embedding prediction only)
@@ -633,6 +644,8 @@ class NEPATask(TrainingTask):
             device: Optional[torch.device] = None,
             dtype: Optional[torch.dtype] = None,
             verbose: bool = True,
+            eval_layer: Optional[int] = None,
+            eval_norm: str = 'final',
     ):
         super().__init__(device=device, dtype=dtype, verbose=verbose)
 
@@ -647,6 +660,8 @@ class NEPATask(TrainingTask):
         self.shift = shift
         self.eval_pool = eval_pool
         self.eval_causal = shift and eval_causal
+        self.eval_layers = resolve_feature_layers(encoder, [eval_layer] if eval_layer is not None else None, eval_norm)
+        self.eval_norm = eval_norm
         self.pixel_loss_weight = pixel_loss_weight
         self.pixel_loss_type = pixel_loss_type
         self.norm_pixel_target = norm_pixel_target
@@ -683,7 +698,8 @@ class NEPATask(TrainingTask):
             _logger.info(
                 f"NEPATask: shift={shift}, causal={shift}, prefix_bidirectional={prefix_bidirectional}, "
                 f"num_prefix_tokens={self._num_prefix_tokens}{pixel_info}, eval_pool={eval_pool}, "
-                f"eval_causal={self.eval_causal}, model={encoder.__class__.__name__}"
+                f"eval_causal={self.eval_causal}, eval_layer={eval_layer}, eval_norm={eval_norm}, "
+                f"model={encoder.__class__.__name__}"
             )
 
     @property
@@ -695,6 +711,8 @@ class NEPATask(TrainingTask):
         return NEPAFeatureModel(
             unwrap_model(module).model,
             causal=self.eval_causal,
+            layers=self.eval_layers or None,
+            norm=self.eval_norm,
             prefix_bidirectional=self.prefix_bidirectional,
         )
 

@@ -180,21 +180,64 @@ def pool_features(
     raise ValueError(f"Unknown pooling strategy: {pool}")
 
 
+def resolve_feature_layers(
+        encoder: nn.Module,
+        layers: Optional[Sequence[int]],
+        norm: str,
+) -> List[int]:
+    """Validate block indices and resolve them in forward order, including negative indices."""
+    if norm not in ('none', 'layer', 'final', 'next'):
+        raise ValueError(f'Unknown feature norm {norm!r}.')
+    if layers is None:
+        if norm != 'final':
+            raise ValueError('Selecting a feature norm requires a feature layer.')
+        return []
+    if not hasattr(encoder, '_norm_intermediate'):
+        raise ValueError('Feature layer selection requires a transformer encoder with intermediate norms.')
+    depth = len(encoder.blocks)
+    indices = sorted(i + depth if i < 0 else i for i in layers)
+    if not indices or indices[0] < 0 or indices[-1] >= depth:
+        raise ValueError(f'Expected feature layers in [{-depth}, {depth - 1}], got {layers}.')
+    if len(set(indices)) != len(indices):
+        raise ValueError(f'Duplicate feature layers in {layers}.')
+    return indices
+
+
 class FeatureEvalModel(nn.Module):
-    """Forward wrapper that makes feature extraction compile as __call__."""
+    """Compile feature extraction as __call__, optionally selecting transformer block outputs."""
 
     is_feature_eval_model = True
 
-    def __init__(self, model: nn.Module):
+    def __init__(
+            self,
+            model: nn.Module,
+            layers: Optional[Sequence[int]] = None,
+            norm: str = 'final',
+    ):
         super().__init__()
         self.model = model
+        self.layers = resolve_feature_layers(getattr(model, 'encoder', model), layers, norm)
+        self.norm = norm
 
-    def forward(self, input: torch.Tensor) -> torch.Tensor:
+    def _intermediates(self, encoder: nn.Module, x: torch.Tensor, **kwargs) -> Union[torch.Tensor, List[torch.Tensor]]:
+        out = encoder.forward_intermediates(
+            x, indices=self.layers, norm=self.norm, stop_early=True, output_fmt='NLC',
+            intermediates_only=True, return_prefix_tokens=True, output_dict=True, **kwargs,
+        )
+        features = out['image_intermediates']
+        # Keep the same prefix layout as final features so pooling handles CLS/registers exactly once.
+        if 'image_intermediates_prefix' in out:
+            features = [torch.cat((p, f), dim=1) for p, f in zip(out['image_intermediates_prefix'], features)]
+        return features[0] if len(features) == 1 else features
+
+    def forward(self, input: torch.Tensor) -> Union[torch.Tensor, List[torch.Tensor]]:
+        if self.layers:
+            return self._intermediates(getattr(self.model, 'encoder', self.model), input)
         if hasattr(self.model, 'forward_features'):
             return self.model.forward_features(input)
         return self.model(input)
 
-    def forward_features(self, input: torch.Tensor) -> torch.Tensor:
+    def forward_features(self, input: torch.Tensor) -> Union[torch.Tensor, List[torch.Tensor]]:
         return self.forward(input)
 
 

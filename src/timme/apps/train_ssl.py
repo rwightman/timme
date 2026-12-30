@@ -185,6 +185,8 @@ def create_ssl_task(
             norm_pixel_target=not cfg.ssl.nepa_no_norm_pixel_target,
             prefix_bidirectional=cfg.ssl.nepa_prefix_bidirectional,
             eval_pool=cfg.ssl.nepa_eval_pool,
+            eval_layer=cfg.ssl.nepa_eval_layer,
+            eval_norm=cfg.ssl.nepa_eval_norm,
             eval_causal=not cfg.ssl.nepa_eval_bidirectional,
             **task_kwargs,
         )
