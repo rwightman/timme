@@ -17,12 +17,23 @@ Usage pattern:
     metrics = eval_task.compute_metrics()  # Final metrics for the epoch
 """
 
-from typing import Dict, List, Optional, Tuple, Union
+from typing import Dict, List, Optional, Sequence, Tuple, Union
 
 import torch
+import torch.distributed as dist
 import torch.nn as nn
 import torch.nn.functional as F
+
 from timm.utils import unwrap_model
+
+
+def _reduce_counts(counts: List[int], device: torch.device) -> List[int]:
+    """Sum exact sample counts once, after all local batches have been processed."""
+    if not dist.is_available() or not dist.is_initialized():
+        return counts
+    stats = torch.tensor(counts, dtype=torch.int64, device='cpu' if dist.get_backend() == 'gloo' else device)
+    dist.all_reduce(stats)
+    return stats.tolist()
 
 
 class EvalTask(nn.Module):
@@ -46,6 +57,19 @@ class EvalTask(nn.Module):
         super().__init__()
         self.trainable_module = trainable_module
         self.trainable_module.eval()
+        self.max_samples: Optional[int] = None
+
+    def _valid_rows(
+            self,
+            output: torch.Tensor,
+            target: torch.Tensor,
+            seen: int,
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
+        """Discard sampler padding after the forward so all ranks run the same collectives."""
+        if self.max_samples is None:
+            return output, target
+        count = max(0, self.max_samples - seen)
+        return output[:count], target[:count]
 
     @property
     def model(self) -> nn.Module:
@@ -173,7 +197,7 @@ class ClassificationEvalTask(EvalTask):
     and targets for computing accuracy metrics.
 
     Running metrics: acc1, acc5 (incremental, updated each batch)
-    Final metrics: acc1, acc5, eval_samples
+    Final metrics: acc1, acc5, loss, eval_samples
 
     Args:
         trainable_module: The trainable module from TrainingTask (or EMA version)
@@ -206,7 +230,10 @@ class ClassificationEvalTask(EvalTask):
 
     def reset(self) -> None:
         """Reset accumulated metrics."""
+        param = next(self.trainable_module.parameters(), None)
+        self._device = param.device if param is not None else torch.device('cpu')
         self._correct = {k: 0 for k in self.topk}
+        self._loss_sum = 0.
         self._total = 0
 
         if self.store_predictions:
@@ -232,7 +259,12 @@ class ClassificationEvalTask(EvalTask):
         """
         with torch.no_grad():
             output = self.trainable_module(input)
+            if isinstance(output, (tuple, list)):
+                output = output[0]
+            output, target = self._valid_rows(output, target, self._total)
             batch_size = target.size(0)
+            self._device = output.device
+            self._loss_sum += F.cross_entropy(output.float(), target, reduction='sum')
 
             # Compute batch accuracy
             maxk = min(max(self.topk), output.size(1))
@@ -242,9 +274,7 @@ class ClassificationEvalTask(EvalTask):
 
             # Accumulate correct counts
             for k in self.topk:
-                if k <= maxk:
-                    correct_k = correct[:k].reshape(-1).float().sum().item()
-                    self._correct[k] += correct_k
+                self._correct[k] += correct[:k].sum()
             self._total += batch_size
 
             # Store predictions if requested
@@ -258,47 +288,21 @@ class ClassificationEvalTask(EvalTask):
             # Return running metrics
             result = {'output': output}
             for k in self.topk:
-                key = f'acc{k}'
-                if self._total > 0:
-                    result[key] = torch.tensor(100.0 * self._correct[k] / self._total)
-                else:
-                    result[key] = torch.tensor(0.0)
-
+                result[f'acc{k}'] = 100.0 * self._correct[k] / max(1, self._total)
             return result
 
     def compute_metrics(self) -> Dict[str, float]:
-        """Compute final accuracy metrics, reduced across distributed ranks when active.
-
-        Returns:
-            Dictionary with acc1, acc5 (if in topk), and sample count
-        """
-        counts = [float(self._correct[k]) for k in self.topk] + [float(self._total)]
-        if torch.distributed.is_available() and torch.distributed.is_initialized():
-            if torch.distributed.get_backend() == 'gloo':
-                device = torch.device('cpu')
-            else:
-                param = next(self.trainable_module.parameters(), None)
-                if param is not None and param.device.type not in ('cpu', 'meta'):
-                    device = param.device
-                elif torch.cuda.is_available():
-                    device = torch.device('cuda', torch.cuda.current_device())
-                else:
-                    device = torch.device('cpu')
-            stats = torch.tensor(counts, dtype=torch.float64, device=device)
-            torch.distributed.all_reduce(stats)
-            counts = stats.tolist()
-
-        total = counts[-1]
-        if total == 0:
-            metrics = {f'acc{k}': 0.0 for k in self.topk}
-            metrics['eval_samples'] = 0.0
-            return metrics
-
-        metrics = {}
-        for k, correct_k in zip(self.topk, counts[:-1]):
-            metrics[f'acc{k}'] = 100.0 * correct_k / total
+        """Compute sample-weighted cross-entropy and top-k accuracy across ranks."""
+        distributed = dist.is_available() and dist.is_initialized()
+        device = self._device if not distributed or dist.get_backend() != 'gloo' else torch.device('cpu')
+        counts = [self._total] + [int(n) for n in self._correct.values()]
+        total, *correct = _reduce_counts(counts, device)
+        loss_sum = torch.as_tensor(self._loss_sum, device=device).clone()
+        if distributed:
+            dist.all_reduce(loss_sum)
+        metrics = {f'acc{k}': 100.0 * n / max(1, total) for k, n in zip(self.topk, correct)}
+        metrics['loss'] = loss_sum.item() / max(1, total)
         metrics['eval_samples'] = float(total)
-
         return metrics
 
     def get_predictions(self) -> Tuple[torch.Tensor, torch.Tensor]:
@@ -372,6 +376,7 @@ class MultiLabelEvalTask(EvalTask):
             output = self.trainable_module(input)
             if isinstance(output, (tuple, list)):
                 output = output[0]
+            self.evaluator.max_samples = self.max_samples
             self.evaluator.update(output, target)
         result = {'output': output}
         result.update({k: torch.tensor(v) for k, v in self.evaluator.summary().items()})
@@ -379,10 +384,52 @@ class MultiLabelEvalTask(EvalTask):
 
     def compute_metrics(self) -> Dict[str, float]:
         """Compute final metrics over the full evaluation set, gathered across distributed ranks."""
-        distributed = torch.distributed.is_available() and torch.distributed.is_initialized()
+        distributed = dist.is_available() and dist.is_initialized()
         metrics = dict(self.evaluator.compute(distributed=distributed))
-        metrics['eval_samples'] = float(self.evaluator.num_samples)
+        metrics['eval_samples'] = float(_reduce_counts([self.evaluator.num_samples], self.evaluator.device)[0])
         return metrics
+
+
+def knn_correct_counts(
+        gallery: torch.Tensor,
+        gallery_labels: torch.Tensor,
+        queries: torch.Tensor,
+        query_labels: torch.Tensor,
+        k_values: Sequence[int],
+        device: torch.device,
+        num_classes: Optional[int] = None,
+        temperature: Optional[float] = None,
+) -> Dict[int, int]:
+    """Count correct k-NN predictions, using majority votes or temperature-weighted cosine similarities."""
+    if not k_values or min(k_values) < 1 or not len(gallery):
+        raise ValueError('k-NN requires positive k values and a nonempty gallery.')
+    if temperature is not None and temperature <= 0:
+        raise ValueError('Weighted k-NN requires a positive temperature.')
+    if num_classes is None:
+        num_classes = int(gallery_labels.max().item()) + 1
+
+    gallery = gallery.to(device=device, dtype=torch.float32)
+    gallery_labels = gallery_labels.to(device=device, dtype=torch.long)
+    max_k = min(max(k_values), len(gallery))
+    correct = {k: torch.zeros((), dtype=torch.long, device=device) for k in k_values}
+    # Bound the size of the query x gallery similarity matrix.
+    for features, targets in zip(queries.split(256), query_labels.split(256)):
+        similarities = features.to(device=device, dtype=torch.float32) @ gallery.T
+        scores, indices = similarities.topk(max_k, dim=1)
+        del similarities
+        neighbors = gallery_labels[indices]
+        targets = targets.to(device)
+        for k in correct:
+            labels = neighbors[:, :k]
+            if temperature is None:
+                predictions = labels.mode(dim=1).values
+            else:
+                weights = (scores[:, :k] / temperature).softmax(dim=1)
+                votes = weights.new_zeros(len(features), num_classes)
+                votes.scatter_add_(1, labels, weights)
+                predictions = votes.argmax(dim=1)
+            correct[k] += (predictions == targets).sum()
+    return {k: count.item() for k, count in correct.items()}
 
 
 class SSLEvalTask(EvalTask):
@@ -482,9 +529,10 @@ class SSLEvalTask(EvalTask):
 
             # Apply pooling
             features = self._pool_features(features)
+            features, target = self._valid_rows(features, target, self._total)
 
             # L2 normalize features for KNN
-            features = F.normalize(features, dim=1)
+            features = F.normalize(features.float(), dim=1)
 
             # Accumulate (store on CPU to save GPU memory)
             self._features.append(features.cpu())
@@ -508,84 +556,26 @@ class SSLEvalTask(EvalTask):
         """
         metrics = {'eval_samples': float(self._total)}
 
-        if self._total == 0:
-            return metrics
-
         if self._gallery_features is not None:
-            query_features = torch.cat(self._features, dim=0)
-            query_targets = torch.cat(self._targets, dim=0)
-            metrics['knn_acc'] = self._compute_knn(
-                self._gallery_features,
-                self._gallery_targets,
-                query_features,
-                query_targets,
-            )
-
+            param = next(self.trainable_module.parameters(), None)
+            device = param.device if param is not None else torch.device('cpu')
+            correct = 0
+            if self._total:
+                features, targets = self.get_features()
+                counts = knn_correct_counts(
+                    self._gallery_features,
+                    self._gallery_targets,
+                    features,
+                    targets,
+                    [self.knn_k],
+                    device,
+                    temperature=self.knn_temperature,
+                )
+                correct = counts[self.knn_k]
+            correct, total = _reduce_counts([correct, self._total], device)
+            metrics['eval_samples'] = float(total)
+            metrics['knn_acc'] = 100.0 * correct / max(1, total)
         return metrics
-
-    def _compute_knn(
-            self,
-            gallery_features: torch.Tensor,
-            gallery_targets: torch.Tensor,
-            query_features: torch.Tensor,
-            query_targets: torch.Tensor,
-    ) -> float:
-        """Compute KNN accuracy.
-
-        Uses weighted voting with temperature scaling.
-
-        Args:
-            gallery_features: Gallery features [N_gallery, D]
-            gallery_targets: Gallery labels [N_gallery]
-            query_features: Query features [N_query, D]
-            query_targets: Query labels [N_query]
-
-        Returns:
-            KNN accuracy as percentage
-        """
-        num_query = query_features.size(0)
-        num_classes = int(max(gallery_targets.max().item(), query_targets.max().item())) + 1
-        k = min(self.knn_k, gallery_features.size(0))
-
-        # Run similarity and voting on the model's accelerator device when present
-        param = next(self.trainable_module.parameters(), None)
-        if param is not None and param.device.type not in ('cpu', 'meta'):
-            device = param.device
-        else:
-            device = torch.device('cpu')
-
-        gallery_features = gallery_features.to(device=device, dtype=torch.float32)
-        gallery_targets = gallery_targets.to(device=device, dtype=torch.long)
-
-        # Process in chunks to avoid OOM
-        chunk_size = 256
-        correct = 0
-
-        for i in range(0, num_query, chunk_size):
-            chunk_features = query_features[i:i + chunk_size].to(device=device, dtype=torch.float32)
-            chunk_targets = query_targets[i:i + chunk_size].to(device=device, dtype=torch.long)
-
-            # Compute similarities [chunk_size, N_gallery]
-            sim = chunk_features @ gallery_features.t()
-
-            # Get top-k neighbors
-            sim_topk, indices_topk = sim.topk(k, dim=1)
-
-            # Get neighbor labels
-            neighbor_labels = gallery_targets[indices_topk]
-
-            # Weighted voting with temperature
-            weights = (sim_topk / self.knn_temperature).softmax(dim=1)
-
-            # Aggregate votes per class
-            votes = torch.zeros(chunk_features.size(0), num_classes, device=device, dtype=weights.dtype)
-            votes.scatter_add_(1, neighbor_labels, weights)
-
-            # Predict class with most votes
-            predictions = votes.argmax(dim=1)
-            correct += (predictions == chunk_targets).sum().item()
-
-        return 100.0 * correct / num_query
 
     def get_features(self) -> Tuple[torch.Tensor, torch.Tensor]:
         """Get all accumulated features and targets.

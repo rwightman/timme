@@ -12,10 +12,11 @@ import torch
 import torch.nn as nn
 from torch.utils.data import DataLoader
 
-from timm.utils import AverageMeter, accuracy, reduce_tensor
+from timm.task.evaluator import ClassificationEvaluator, evaluation_sample_limit
+from timm.utils import AverageMeter, reduce_tensor
 
 from .config import TrainConfig
-from .device import DeviceEnv, input_channels_last, input_to_device, is_primary
+from .device import DeviceEnv, input_batch_size, input_channels_last, input_to_device, is_primary
 
 if TYPE_CHECKING:
     from timme.task import EvalTask
@@ -67,11 +68,14 @@ def validate(
     """
     batch_time_m = AverageMeter()
     losses_m = AverageMeter()
-    top1_m = AverageMeter()
-    top5_m = AverageMeter()
 
     # Check if this is a self-supervised task
     is_ssl = cfg.ssl.ssl_method is not None
+    if not is_ssl:
+        max_samples = evaluation_sample_limit(loader)
+        if max_samples is not None and cfg.misc.tta > 1:
+            max_samples //= cfg.misc.tta
+        evaluator = ClassificationEvaluator(device=device_env.device, max_samples=max_samples, criterion=loss_fn)
 
     model.eval()
 
@@ -98,7 +102,6 @@ def validate(
                     # Self-supervised: use task for forward and loss
                     result = task(input, target)
                     loss = result['loss']
-                    output = result.get('output', None)
                 else:
                     # Classification: use model directly
                     output = model(input)
@@ -111,60 +114,32 @@ def validate(
                         output = output.unfold(0, reduce_factor, reduce_factor).mean(dim=2)
                         target = target[0 : target.size(0) : reduce_factor]
 
-                    loss = loss_fn(output, target)
+                    if is_ssl:
+                        loss = loss_fn(output, target)
+                    else:
+                        evaluator.update(output, target)
 
-            # Compute accuracy for classification
-            if not is_ssl:
-                acc1, acc5 = accuracy(output, target, topk=(1, 5))
+            if is_ssl:
+                if device_env.distributed:
+                    loss = reduce_tensor(loss, device_env.world_size)
+                losses_m.update(loss.item(), input_batch_size(input))
 
-            # Distributed reduction
-            if device_env.distributed:
-                reduced_loss = reduce_tensor(loss.data, device_env.world_size)
-                if not is_ssl:
-                    acc1 = reduce_tensor(acc1, device_env.world_size)
-                    acc5 = reduce_tensor(acc5, device_env.world_size)
-            else:
-                reduced_loss = loss.data
-
-            # Synchronize for accurate timing
             _device_synchronize(device)
-
-            batch_size = input.shape[0] if not isinstance(input, dict) else input['patches'].shape[0]
-            losses_m.update(reduced_loss.item(), batch_size)
-            if not is_ssl:
-                top1_m.update(acc1.item(), batch_size)
-                top5_m.update(acc5.item(), batch_size)
-
             batch_time_m.update(time.time() - end)
             end = time.time()
 
             if is_primary(device_env) and (last_batch or batch_idx % cfg.misc.log_interval == 0):
                 log_name = 'Test' + log_suffix
-                if is_ssl:
-                    _logger.info(
-                        f'{log_name}: [{batch_idx:>4d}/{last_idx}]  '
-                        f'Time: {batch_time_m.val:.3f} ({batch_time_m.avg:.3f})  '
-                        f'Loss: {losses_m.val:>7.4f} ({losses_m.avg:>7.4f})'
-                    )
-                else:
-                    _logger.info(
-                        f'{log_name}: [{batch_idx:>4d}/{last_idx}]  '
-                        f'Time: {batch_time_m.val:.3f} ({batch_time_m.avg:.3f})  '
-                        f'Loss: {losses_m.val:>7.3f} ({losses_m.avg:>6.3f})  '
-                        f'Acc@1: {top1_m.val:>7.3f} ({top1_m.avg:>7.3f})  '
-                        f'Acc@5: {top5_m.val:>7.3f} ({top5_m.avg:>7.3f})'
-                    )
+                metrics = {'loss': losses_m.avg} if is_ssl else evaluator.summary()
+                summary = '  '.join(f'{name}: {value:.4f}' for name, value in metrics.items())
+                _logger.info(
+                    f'{log_name}: [{batch_idx:>4d}/{last_idx}]  '
+                    f'Time: {batch_time_m.val:.3f} ({batch_time_m.avg:.3f})  {summary}'
+                )
 
     if is_ssl:
-        metrics = OrderedDict([('loss', losses_m.avg)])
-    else:
-        metrics = OrderedDict([
-            ('loss', losses_m.avg),
-            ('top1', top1_m.avg),
-            ('top5', top5_m.avg),
-        ])
-
-    return metrics
+        return OrderedDict(loss=losses_m.avg)
+    return evaluator.compute(distributed=device_env.distributed)
 
 
 def _device_synchronize(device: torch.device) -> None:
@@ -229,6 +204,7 @@ def validate_with_task(
     amp_autocast = device_env.amp_autocast
 
     eval_task.reset()
+    eval_task.max_samples = evaluation_sample_limit(loader)
 
     end = time.time()
     last_idx = len(loader) - 1
@@ -274,6 +250,10 @@ def validate_with_task(
                 _logger.info('  '.join(log_parts))
 
     metrics = eval_task.compute_metrics()
+
+    if device_env.distributed and is_primary(device_env):
+        summary = '  '.join(f'{name}: {value:.4f}' for name, value in metrics.items())
+        _logger.info(f'Test{log_suffix} (all ranks): {summary}')
 
     # Add backward-compatible aliases for metric names
     # (ClassificationEvalTask uses acc1/acc5, old validate() used top1/top5)
@@ -384,6 +364,7 @@ def validate_knn(
         _logger.info(f'Extracting gallery features{log_suffix}...')
 
     eval_task.reset()
+    eval_task.max_samples = evaluation_sample_limit(train_loader)
 
     with torch.inference_mode():
         for input, target in train_loader:
@@ -414,6 +395,7 @@ def validate_knn(
         _logger.info(f'Evaluating KNN{log_suffix}...')
 
     eval_task.reset()
+    eval_task.max_samples = evaluation_sample_limit(val_loader)
     eval_task.set_gallery(gallery_features, gallery_targets)
 
     with torch.inference_mode():
@@ -431,19 +413,6 @@ def validate_knn(
                 eval_task(input, target)
 
     metrics = eval_task.compute_metrics()
-
-    # Each rank classified its own shard of queries against the full gallery, reduce to the full query set
-    if device_env.distributed:
-        num_samples = metrics.get('eval_samples', 0.0)
-        stats = torch.tensor(
-            [metrics.get('knn_acc', 0.0) * num_samples / 100.0, num_samples],
-            dtype=torch.float64,
-            device=device,
-        )
-        torch.distributed.all_reduce(stats)
-        metrics['eval_samples'] = stats[1].item()
-        if stats[1].item() > 0:
-            metrics['knn_acc'] = 100.0 * stats[0].item() / stats[1].item()
 
     if is_primary(device_env):
         _logger.info(f"KNN accuracy{log_suffix}: {metrics.get('knn_acc', 0):.2f}%")

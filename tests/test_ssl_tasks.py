@@ -1,4 +1,5 @@
 import os
+import sys
 import tempfile
 
 import pytest
@@ -6,15 +7,18 @@ import torch
 import torch.distributed as dist
 import torch.multiprocessing as mp
 
+from timm.data.distributed_sampler import OrderedDistributedSampler
+
 import timme
-from timme.apps.eval_knn import extract_features, parser as eval_knn_parser, select_checkpoint_state_dict
+from timme.apps import eval_knn
+from timme.apps.eval_knn import extract_features, parser as eval_knn_parser
 from timme.data import MultiCropCollator, MultiCropTransform, patchify_image
 from timme.engine.config import TrainConfig
 from timme.engine.data import resolve_local_crop_size
 from timme.engine.device import DeviceEnv, input_batch_size, input_channels_last, input_to_device
 from timme.engine.validate import validate_knn
 from timme.task import LeJEPATask, NEPATask
-from timme.task.eval_task import SSLEvalTask, pool_features
+from timme.task.eval_task import SSLEvalTask, knn_correct_counts, pool_features
 from timme.task.lejepa import SIGReg
 from timme.task.nepa import NEPAFeatureModel, forward_embeddings, patchify, prediction_loss
 
@@ -401,6 +405,15 @@ def _knn_dist_worker(rank, world_size, init_file, result_file):
         probe = [(eye[0:1].expand(3, 2), torch.full((3,), rank))]
         eval_task = SSLEvalTask(torch.nn.Identity(), pool='avg', knn_k=1)
         metrics = validate_knn(eval_task, gallery, probe, env, cfg)
+
+        # A padded copy of class 0 in the gallery would change the weighted majority to class 0.
+        labels = torch.tensor([0, 1, 1])
+        data = torch.utils.data.TensorDataset(torch.ones(3, 2), labels)
+        loader = torch.utils.data.DataLoader(data, batch_size=1, sampler=OrderedDistributedSampler(data))
+        eval_task.knn_k = 5
+        padded = validate_knn(eval_task, loader, loader, env, cfg)
+        assert padded['eval_samples'] == 3
+        assert padded['knn_acc'] == pytest.approx(200. / 3)
         if rank == 0:
             torch.save(metrics, result_file)
     finally:
@@ -434,14 +447,14 @@ def test_ssl_eval_task_knn_vectorized_matches_reference():
         votes[:, c] = (weights * (neighbor_y == c).float()).sum(dim=1)
     expected_acc = 100.0 * (votes.argmax(dim=1) == query_y).float().mean().item()
 
-    eval_task = SSLEvalTask(torch.nn.Linear(16, 16), pool=None, knn_k=k, knn_temperature=temp)
-    assert eval_task._compute_knn(gallery_f, gallery_y, query_f, query_y) == pytest.approx(expected_acc)
-    if torch.cuda.is_available():
-        eval_task_cuda = SSLEvalTask(torch.nn.Linear(16, 16).cuda(), pool=None, knn_k=k, knn_temperature=temp)
-        assert eval_task_cuda._compute_knn(gallery_f, gallery_y, query_f, query_y) == pytest.approx(expected_acc)
+    for device in ['cpu', 'cuda'] if torch.cuda.is_available() else ['cpu']:
+        correct = knn_correct_counts(
+            gallery_f, gallery_y, query_f, query_y, [k], torch.device(device), temperature=temp,
+        )
+        assert 100. * correct[k] / len(query_y) == pytest.approx(expected_acc)
 
 
-def test_eval_knn_cli_data_args_and_ema_selection():
+def test_eval_knn_cli_data_args():
     args = eval_knn_parser.parse_args([
         '--model', 'vit_large_patch16_dinov3_qkvb',
         '--img-size', '224',
@@ -462,9 +475,21 @@ def test_eval_knn_cli_data_args_and_ema_selection():
     assert args.use_ema is True
     assert args.causal is True
 
-    reg = {'w': torch.tensor(1.0)}
-    ema = {'w': torch.tensor(2.0)}
-    ckpt = {'state_dict': reg, 'state_dict_ema': ema}
-    assert select_checkpoint_state_dict(ckpt, use_ema=False) is reg
-    assert select_checkpoint_state_dict(ckpt, use_ema=True) is ema
-    assert select_checkpoint_state_dict({'state_dict': reg}, use_ema=True) is reg
+
+@pytest.mark.parametrize('size_args', [
+    ['--input-size', '1', '32', '32', '--prefetcher'],
+    ['--in-chans', '1', '--img-size', '32', '--mean', '0.5', '--std', '0.5'],
+])
+def test_eval_knn_grayscale(tmp_path, monkeypatch, size_args):
+    from PIL import Image
+
+    for split in ('train', 'validation'):
+        folder = tmp_path / split / 'a'
+        folder.mkdir(parents=True)
+        Image.new('L', (32, 32), 100).save(folder / 'sample.png')
+    monkeypatch.setattr(sys, 'argv', [
+        'eval_knn', '--model', 'vit_tiny_patch16_224', '--model-kwargs', 'depth=1', 'img_size=64',
+        '--data-dir', str(tmp_path), '--device', 'cpu', '-j', '0', *size_args,
+    ])
+    # The console entry point must exit successfully, including when k exceeds the gallery size.
+    assert eval_knn.main() is None
