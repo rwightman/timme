@@ -566,15 +566,15 @@ def train_ssl(cfg: TrainConfig) -> Optional[float]:
             latest_metric = None if rank_by_knn else train_metrics['loss']
             if run_knn:
                 # Distribute EMA batch norm stats before evaluation
-                if task.has_ema() and not cfg.ema.model_ema_force_cpu:
-                    if device_env.distributed and cfg.device.dist_bn in ('broadcast', 'reduce'):
-                        utils.distribute_bn(
-                            task.get_trainable_module(ema=True),
-                            device_env.world_size,
-                            cfg.device.dist_bn == 'reduce',
-                        )
+                use_ema = task.has_ema() and not cfg.ema.model_ema_force_cpu
+                if use_ema and device_env.distributed and cfg.device.dist_bn in ('broadcast', 'reduce'):
+                    utils.distribute_bn(
+                        task.get_trainable_module(ema=True),
+                        device_env.world_size,
+                        cfg.device.dist_bn == 'reduce',
+                    )
 
-                with task.evaluation(use_ema=True) as (eval_task, dtype):
+                with task.evaluation(use_ema=use_ema) as (eval_task, dtype):
                     eval_task.knn_k = cfg.ssl.knn_k
                     eval_task.knn_temperature = cfg.ssl.knn_temperature
                     eval_metrics = validate_knn(
