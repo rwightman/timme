@@ -357,7 +357,7 @@ class SSLConfig:
     ibot_center_momentum: float = 0.9
     ibot_patch_weight: float = 1.0
     # SSL evaluation (feature-based: knn, retrieval, prototype, etc.)
-    ssl_eval_metric: str = 'loss'  # 'loss', 'knn', 'retrieval', 'prototype'
+    ssl_eval_metric: str = 'loss'  # 'loss', 'knn'
     ssl_eval_interval: int = 5  # Run feature-based eval every N epochs
     # Evaluation data (ref/probe sets for knn, retrieval, etc.)
     eval_data: ProbeDataConfig = field(default_factory=ProbeDataConfig)

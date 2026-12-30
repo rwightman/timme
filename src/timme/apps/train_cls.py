@@ -239,7 +239,7 @@ def train_cls(cfg: TrainConfig) -> Optional[float]:
         cfg: Complete training configuration.
 
     Returns:
-        Best metric value achieved during training, or None if no validation.
+        Best validation metric or, without validation, lowest training loss. None if no checkpoint was ranked.
 
     Example::
 
@@ -315,7 +315,7 @@ def train_cls(cfg: TrainConfig) -> Optional[float]:
 
     # Setup output directory and checkpoint saver
     output_dir = None
-    eval_metric = resolve_eval_metric(cfg)
+    eval_metric = resolve_eval_metric(cfg) if loader_eval is not None else 'loss'
     decreasing_metric = eval_metric == 'loss'
 
     if is_primary(device_env):
@@ -443,11 +443,10 @@ def train_cls(cfg: TrainConfig) -> Optional[float]:
                 )
 
             # Get metric for checkpointing
-            latest_metric = (
-                eval_metrics[eval_metric]
-                if eval_metrics and eval_metric in eval_metrics
-                else train_metrics.get(eval_metric, train_metrics['loss'])
-            )
+            metrics = eval_metrics if eval_metrics is not None else train_metrics
+            if eval_metric not in metrics:
+                raise ValueError(f'Unknown eval metric {eval_metric!r}, available metrics: {list(metrics)}')
+            latest_metric = metrics[eval_metric]
 
             # Save checkpoint
             if saver is not None:

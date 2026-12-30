@@ -300,7 +300,7 @@ def train_ssl(cfg: TrainConfig) -> Optional[float]:
         cfg: Complete training configuration. Must have cfg.ssl.ssl_method set.
 
     Returns:
-        Best loss value achieved during training, or None if no validation.
+        Best k-NN accuracy or training loss, or None if no checkpoint was ranked.
 
     Raises:
         ValueError: If cfg.ssl.ssl_method is not specified.
@@ -321,6 +321,12 @@ def train_ssl(cfg: TrainConfig) -> Optional[float]:
         raise ValueError(
             "SSL method must be specified in cfg.ssl.ssl_method. Available methods: nepa, lejepa, mae, simmim, ibot"
         )
+
+    if cfg.ssl.ssl_eval_metric not in ('loss', 'knn'):
+        raise ValueError(f'Unsupported SSL eval metric: {cfg.ssl.ssl_eval_metric}')
+    rank_by_knn = cfg.ssl.ssl_eval_metric == 'knn'
+    if rank_by_knn and (cfg.ssl.ssl_eval_interval <= 0 or cfg.ssl.knn_k <= 0 or cfg.ssl.knn_temperature <= 0):
+        raise ValueError('SSL k-NN requires positive ssl_eval_interval, knn_k and knn_temperature.')
 
     # Setup device and distributed training
     check_naflex_config(cfg)
@@ -361,11 +367,6 @@ def train_ssl(cfg: TrainConfig) -> Optional[float]:
     model_patch_size = get_naflex_patch_size(model) if cfg.naflex.naflex_loader else None
 
     # Create data loaders
-    # Note: SSL doesn't use mixup/cutmix, set to disabled
-    ssl_cfg = cfg
-    # We could modify cfg here to disable mixup for SSL, but the task ignores targets anyway
-
-    mixup_fn = None
     naflex_mode = False
 
     if ssl_method in ('lejepa', 'ibot'):
@@ -397,7 +398,7 @@ def train_ssl(cfg: TrainConfig) -> Optional[float]:
         )
         cfg.loader.prefetcher = False
         loader_train = create_multiview_train_loader(
-            ssl_cfg,
+            cfg,
             data_config,
             device_env,
             num_views=cfg.ssl.num_views,
@@ -410,22 +411,24 @@ def train_ssl(cfg: TrainConfig) -> Optional[float]:
             raise ValueError('naflex_loader is not supported with nepa, it requires fixed grid image batches.')
         # Single-view methods (NEPA, etc.) use standard loader
         _logger.info(f'Creating standard loader for {ssl_method}')
-        loader_train, mixup_fn, naflex_mode = create_train_loader(
-            ssl_cfg,
+        loader_train, _, naflex_mode = create_train_loader(
+            cfg,
             data_config,
             device_env,
             num_classes=num_classes,
             model_patch_size=model_patch_size,
         )
 
-    # Create evaluation loaders for feature-based metrics (knn, retrieval, etc.)
+    # Create k-NN evaluation loaders
     # Both use eval transforms (no augmentation) - single view only
     # ref = reference set (typically train), probe = query set (typically val)
     loader_eval_ref = None
     loader_eval_probe = None
-    if cfg.ssl.ssl_eval_metric != 'loss':
-        ref_split = cfg.ssl.eval_data.ref.split or 'train'
-        probe_split = cfg.ssl.eval_data.probe.split or 'validation'
+    if rank_by_knn:
+        ref_split = cfg.ssl.eval_data.ref.split
+        probe_split = cfg.ssl.eval_data.probe.split
+        if not ref_split or not probe_split:
+            raise ValueError('SSL k-NN requires both a reference split and a probe split.')
         _logger.info(
             f'Creating {cfg.ssl.ssl_eval_metric} evaluation loaders (ref: {ref_split}, probe: {probe_split})'
         )
@@ -434,7 +437,7 @@ def train_ssl(cfg: TrainConfig) -> Optional[float]:
             path=cfg.ssl.eval_data.path,
         )
         loader_eval_ref = create_eval_loader(
-            ssl_cfg,
+            cfg,
             data_config,
             device_env,
             model_patch_size=model_patch_size,
@@ -442,7 +445,7 @@ def train_ssl(cfg: TrainConfig) -> Optional[float]:
             fallback_source=eval_fallback,
         )
         loader_eval_probe = create_eval_loader(
-            ssl_cfg,
+            cfg,
             data_config,
             device_env,
             model_patch_size=model_patch_size,
@@ -463,7 +466,6 @@ def train_ssl(cfg: TrainConfig) -> Optional[float]:
     # Checkpoints are ranked by one metric for the whole run so the saver history stays comparable. With KNN eval,
     # rank by KNN accuracy (higher is better), epochs without a KNN eval are kept as unranked checkpoints. Otherwise
     # rank by training loss (lower is better for most SSL objectives).
-    rank_by_knn = cfg.ssl.ssl_eval_metric == 'knn' and loader_eval_ref is not None and loader_eval_probe is not None
     eval_metric = 'knn_acc' if rank_by_knn else 'loss'
     # Epochs without a KNN eval still write the KNN columns (empty) so summary.csv rows stay aligned with its header
     empty_eval_metrics = dict.fromkeys(('eval_samples', 'knn_acc'), '') if rank_by_knn else None
@@ -556,23 +558,13 @@ def train_ssl(cfg: TrainConfig) -> Optional[float]:
             # Validation / Checkpointing
             epoch_p_1 = epoch + 1
             save_milestone = epoch_p_1 in cfg.misc.save_epochs
-            if epoch_p_1 % cfg.misc.val_interval != 0 and epoch_p_1 != end_epoch and not save_milestone:
+            run_knn = rank_by_knn and epoch_p_1 % cfg.ssl.ssl_eval_interval == 0
+            if not (run_knn or save_milestone or epoch_p_1 == end_epoch or epoch_p_1 % cfg.misc.val_interval == 0):
                 continue
 
-            # For SSL, use training loss as the epoch metric (eval loss isn't useful)
-            # Only run feature-based eval (knn, retrieval, etc.) if configured
             eval_metrics = None
             latest_metric = None if rank_by_knn else train_metrics['loss']
-
-            # Check if this is a feature-based eval epoch
-            run_feature_eval = (
-                cfg.ssl.ssl_eval_metric != 'loss'
-                and loader_eval_ref is not None
-                and loader_eval_probe is not None
-                and epoch_p_1 % cfg.ssl.ssl_eval_interval == 0
-            )
-
-            if run_feature_eval:
+            if run_knn:
                 # Distribute EMA batch norm stats before evaluation
                 if task.has_ema() and not cfg.ema.model_ema_force_cpu:
                     if device_env.distributed and cfg.device.dist_bn in ('broadcast', 'reduce'):
@@ -582,25 +574,18 @@ def train_ssl(cfg: TrainConfig) -> Optional[float]:
                             cfg.device.dist_bn == 'reduce',
                         )
 
-                if cfg.ssl.ssl_eval_metric == 'knn':
-                    with task.evaluation(use_ema=True) as (eval_task, dtype):
-                        eval_task.knn_k = cfg.ssl.knn_k
-                        eval_task.knn_temperature = cfg.ssl.knn_temperature
-                        eval_metrics = validate_knn(
-                            eval_task,
-                            loader_eval_ref,
-                            loader_eval_probe,
-                            device_env,
-                            cfg,
-                            model_dtype=dtype,
-                        )
-                    latest_metric = eval_metrics.get('knn_acc', 0.0)
-
-                    if is_primary(device_env):
-                        _logger.info(f'KNN accuracy: {latest_metric:.2f}%')
-                else:
-                    # Future: retrieval, prototype, etc.
-                    _logger.warning(f'Eval metric {cfg.ssl.ssl_eval_metric} not yet implemented')
+                with task.evaluation(use_ema=True) as (eval_task, dtype):
+                    eval_task.knn_k = cfg.ssl.knn_k
+                    eval_task.knn_temperature = cfg.ssl.knn_temperature
+                    eval_metrics = validate_knn(
+                        eval_task,
+                        loader_eval_ref,
+                        loader_eval_probe,
+                        device_env,
+                        cfg,
+                        model_dtype=dtype,
+                    )
+                latest_metric = eval_metrics['knn_acc']
 
             # Update summary
             if output_dir is not None:

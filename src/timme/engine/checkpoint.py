@@ -223,6 +223,10 @@ def check_run_config(cfg: TrainConfig) -> None:
     Raises:
         ValueError: If ``resume='auto'`` has no experiment name, or stop / save epochs are not positive.
     """
+    if cfg.model.grad_accum_steps < 1:
+        raise ValueError('model.grad_accum_steps must be positive.')
+    if cfg.misc.val_interval < 1 or cfg.misc.log_interval < 1:
+        raise ValueError('misc.val_interval and misc.log_interval must be positive.')
     if cfg.model.resume == 'auto' and not cfg.misc.experiment:
         raise ValueError("resume='auto' requires misc.experiment so the output dir to resume from is known.")
     if cfg.scheduler.stop_epoch is not None and cfg.scheduler.stop_epoch < 1:
