@@ -1,11 +1,12 @@
 """Attention selection and intermediate features shared by transformer encoders."""
 
 from inspect import signature
-from typing import Callable, Dict, Optional, Type, Union
+from typing import Callable, Dict, List, Optional, Type, Union
 
 import torch
 
 from timm import layers
+from timm.models._features import feature_take_indices
 
 from ..arch import ImageEncoder
 
@@ -55,7 +56,22 @@ def resolve_attention(
 
 
 class AttentionEncoder(ImageEncoder):
-    """Switch transformer backends without changing parameters or checkpoint keys."""
+    """Shared attention backend and block intermediate support for transformer encoders."""
+
+    @property
+    def num_intermediates(self) -> int:
+        return len(self.blocks)
+
+    def prune_intermediate_layers(
+            self,
+            indices: Union[int, List[int]] = 1,
+            prune_norm: bool = False,
+    ) -> List[int]:
+        take_indices, max_index = feature_take_indices(self.num_intermediates, indices)
+        self.blocks = self.blocks[:max_index + 1]
+        if prune_norm and hasattr(self, 'norm'):
+            self.norm = torch.nn.Identity()
+        return take_indices
 
     def _norm_intermediate(self, x: torch.Tensor, index: int, norm: Union[bool, str]) -> torch.Tensor:
         """Normalize a block readout without changing the residual stream."""

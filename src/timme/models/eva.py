@@ -359,6 +359,9 @@ class Eva(AttentionEncoder):
             has_cls_token=cfg.class_token,
             default_pool_type=cfg.global_pool or 'avg',
             supports_variable_input=cfg.dynamic_img_size,
+            intermediate_type='block',
+            supports_attn_mask=True,
+            supports_is_causal=True,
         )
 
         self.init_weights(needs_reset=False)
@@ -585,7 +588,7 @@ class Eva(AttentionEncoder):
         assert output_fmt in ('NCHW', 'NLC'), 'Output format for EVA-ViT features must be NCHW or NLC.'
         reshape = output_fmt == 'NCHW'
         intermediates: List[torch.Tensor] = []
-        take_indices, max_index = feature_take_indices(len(self.blocks), indices)
+        take_indices, max_index = feature_take_indices(self.num_intermediates, indices)
 
         B, _, height, width = x.shape
         x = self.patch_embed(x)
@@ -647,17 +650,6 @@ class Eva(AttentionEncoder):
         if intermediates_only:
             return intermediates
         return self.norm(x), intermediates
-
-    def prune_intermediate_layers(
-            self,
-            indices: Union[int, List[int]] = 1,
-            prune_norm: bool = False,
-    ) -> List[int]:
-        take_indices, max_index = feature_take_indices(len(self.blocks), indices)
-        self.blocks = self.blocks[:max_index + 1]
-        if prune_norm:
-            self.norm = nn.Identity()
-        return take_indices
 
     def forward(
             self,

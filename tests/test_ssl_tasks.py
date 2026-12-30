@@ -18,7 +18,7 @@ from timme.engine.data import resolve_local_crop_size
 from timme.engine.device import DeviceEnv, input_batch_size, input_channels_last, input_to_device
 from timme.engine.validate import validate_knn
 from timme.task import LeJEPATask, NEPATask
-from timme.task.eval_task import SSLEvalTask, knn_correct_counts, pool_features
+from timme.task.eval_task import FeatureEvalModel, SSLEvalTask, knn_correct_counts, pool_features
 from timme.task.lejepa import SIGReg
 from timme.task.nepa import NEPAFeatureModel, forward_embeddings, patchify, prediction_loss
 
@@ -327,6 +327,46 @@ def test_nepa_eval_uses_training_attention():
         assert torch.allclose(eval_task.trainable_module(x), encoder(x), atol=1e-5)
 
 
+@torch.no_grad()
+def test_nepa_explicit_mask_fallback():
+    encoder = timme.create_encoder('vit_tiny_patch16_224', img_size=32, depth=2).eval()
+    images = torch.randn(2, 3, 32, 32)
+    expected = encoder(images, is_causal=True)
+    encoder.traits.supports_is_causal = False
+    task = NEPATask(encoder, eval_layer=-1, eval_norm='next', verbose=False)
+    calls = []
+    handle = encoder.blocks[0].register_forward_pre_hook(
+        lambda module, args, kwargs: calls.append(kwargs), with_kwargs=True,
+    )
+    try:
+        train = task(images)['output']
+        features = task.get_eval_task(use_ema=False).trainable_module(images)
+    finally:
+        handle.remove()
+    assert len(calls) == 2
+    assert all(c.get('attn_mask') is not None and not c.get('is_causal') for c in calls)
+    torch.testing.assert_close(train, expected, atol=1e-5, rtol=1e-4)
+    torch.testing.assert_close(features, expected, atol=1e-5, rtol=1e-4)
+
+
+def test_nepa_mask_requirements():
+    encoder = timme.create_encoder('vit_tiny_patch16_224', img_size=32, depth=1, reg_tokens=2)
+    encoder.traits.supports_attn_mask = False
+    NEPATask(encoder, verbose=False)
+    with pytest.raises(ValueError, match='bidirectional prefix'):
+        NEPATask(encoder, prefix_bidirectional=True, verbose=False)
+    encoder.traits.supports_is_causal = False
+    with pytest.raises(ValueError, match='is_causal or attn_mask'):
+        NEPAFeatureModel(encoder)
+    with pytest.raises(ValueError, match='is_causal or attn_mask'):
+        NEPATask(encoder, verbose=False)
+    NEPATask(encoder, shift=False, verbose=False)
+
+    naflex = timme.create_encoder('naflexvit_base_patch16_map', img_size=32, depth=1)
+    with pytest.raises(TypeError, match='patch and position embeddings'):
+        NEPATask(naflex, verbose=False)
+
+
 def test_nepa_rejects_patch_dropout():
     encoder = timme.create_encoder('vit_tiny_patch16_224', img_size=32, patch_drop_rate=0.25)
     with pytest.raises(ValueError, match='patch dropout'):
@@ -523,23 +563,42 @@ def test_nepa_eval_layer(causal: bool):
 
 @torch.no_grad()
 def test_knn_layer_search_single_pass():
-    encoder = timme.create_encoder('vit_tiny_patch16_224', depth=3, img_size=32, reg_tokens=2).eval()
+    encoder = timme.create_encoder('vit_tiny_patch16_224', depth=4, img_size=32, reg_tokens=2).eval()
     images = torch.randn(5, 3, 32, 32)
     loader = torch.utils.data.DataLoader(torch.utils.data.TensorDataset(images, torch.arange(5)), batch_size=3)
     calls = []
     handles = [block.register_forward_hook(lambda *_: calls.append(1)) for block in encoder.blocks]
     model = NEPAFeatureModel(encoder, prefix_bidirectional=True, layers=[-2, 0], norm='next')
-    multi, labels = extract_features(model, encoder, loader, torch.device('cpu'), feature_type='avg')
-    assert len(calls) == 2 * len(loader)
+    # Wrapping the extractor hides its attributes, but must preserve all selected layers.
+    multi, labels = extract_features(
+        torch.nn.Sequential(model), encoder, loader, torch.device('cpu'), feature_type='avg',
+    )
+    assert len(calls) == 3 * len(loader)
     for handle in handles:
         handle.remove()
-    assert model.layers == [0, 1]
+    assert model.feature_layers == [0, 2]
     assert multi.shape == (5, 2, encoder.embed_dim)
     assert labels.tolist() == list(range(5))
-    for i in model.layers:
-        single = NEPAFeatureModel(encoder, prefix_bidirectional=True, layers=[i], norm='next')
+    for i, layer in enumerate(model.feature_layers):
+        single = NEPAFeatureModel(encoder, prefix_bidirectional=True, layers=[layer], norm='next')
         features, _ = extract_features(single, encoder, loader, torch.device('cpu'), feature_type='avg')
         torch.testing.assert_close(multi[:, i], features)
+
+
+@torch.no_grad()
+def test_knn_layer_traits():
+    encoder = timme.create_encoder('vit_tiny_patch16_224', depth=3, img_size=32)
+    encoder.prune_intermediate_layers([1])
+    assert FeatureEvalModel(encoder, layers=[-1]).feature_layers == [1]
+    with pytest.raises(ValueError, match='feature layers'):
+        FeatureEvalModel(encoder, layers=[2])
+
+    # A list of stage outputs is distinct from an explicit search over token blocks.
+    cnn = timme.create_encoder('resnet18', out_indices=(0, 1)).eval()
+    with pytest.raises(ValueError, match='Feature layer selection'):
+        FeatureEvalModel(cnn, layers=[0])
+    images = torch.randn(2, 3, 32, 32)
+    torch.testing.assert_close(FeatureEvalModel(cnn)(images), cnn(images)[0])
 
 
 def test_knn_layer_errors():

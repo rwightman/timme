@@ -61,6 +61,11 @@ class ImageEncoder(nn.Module):
         return self._out_indices
 
     @property
+    def num_intermediates(self) -> int:
+        """Number of selectable intermediate outputs, independent of out_indices."""
+        return len(self.feature_info)
+
+    @property
     def output_dim(self) -> int:
         return self.traits.output_dim
 

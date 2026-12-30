@@ -189,6 +189,7 @@ class ResNet(ImageEncoder):
             **block_args,
             **dd,
         )
+        self._layer_names = tuple(name for name, _ in stage_modules)
         for stage in stage_modules:
             self.add_module(*stage)  # layer1, layer2, etc
         self.feature_info = FeatureInfo(
@@ -253,6 +254,10 @@ class ResNet(ImageEncoder):
     #   - no out_indices  -> calls _forward_features(x)
     #   - with out_indices -> calls forward_intermediates(x, indices=..., intermediates_only=True)
 
+    @property
+    def num_intermediates(self) -> int:
+        return len(self._layer_names) + 1
+
     def forward_intermediates(
             self,
             x: torch.Tensor,
@@ -264,7 +269,7 @@ class ResNet(ImageEncoder):
     ) -> Union[List[torch.Tensor], Tuple[torch.Tensor, List[torch.Tensor]]]:
         assert output_fmt in ('NCHW',), 'Output shape must be NCHW.'
         intermediates = []
-        take_indices, max_index = feature_take_indices(5, indices)
+        take_indices, max_index = feature_take_indices(self.num_intermediates, indices)
 
         feat_idx = 0
         x = self.conv1(x)
@@ -274,9 +279,7 @@ class ResNet(ImageEncoder):
             intermediates.append(x)
         x = self.maxpool(x)
 
-        layer_names = ('layer1', 'layer2', 'layer3', 'layer4')
-        if stop_early:
-            layer_names = layer_names[:max_index]
+        layer_names = self._layer_names[:max_index] if stop_early else self._layer_names
         for n in layer_names:
             feat_idx += 1
             layer = getattr(self, n)
@@ -296,13 +299,13 @@ class ResNet(ImageEncoder):
             indices: Union[int, List[int]] = 1,
             prune_norm: bool = False,
     ) -> List[int]:
-        take_indices, max_index = feature_take_indices(5, indices)
-        layer_names = ('layer1', 'layer2', 'layer3', 'layer4')
-        for n in layer_names[max_index:]:
+        take_indices, max_index = feature_take_indices(self.num_intermediates, indices)
+        for n in self._layer_names[max_index:]:
             setattr(self, n, nn.Sequential())  # empty, not Identity, so (flattened) checkpoint_seq can iterate it
         if max_index == 0:
             self.maxpool = nn.Identity()  # follows the stem feature, may have params (conv pool)
-        if max_index < 4:
+        if max_index < len(self._layer_names):
+            self._layer_names = self._layer_names[:max_index]
             # features now end at the last kept tap
             self.traits.output_dim = self.feature_info[max_index]['num_chs']
         return take_indices

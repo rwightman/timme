@@ -273,6 +273,10 @@ class ConvNeXt(ImageEncoder):
         x = self.norm_pre(x)
         return x
 
+    @property
+    def num_intermediates(self) -> int:
+        return len(self.stages)
+
     def forward_intermediates(
             self,
             x: torch.Tensor,
@@ -284,7 +288,7 @@ class ConvNeXt(ImageEncoder):
     ) -> Union[List[torch.Tensor], Tuple[torch.Tensor, List[torch.Tensor]]]:
         assert output_fmt in ('NCHW',), 'Output shape must be NCHW.'
         intermediates = []
-        take_indices, max_index = feature_take_indices(len(self.stages), indices)
+        take_indices, max_index = feature_take_indices(self.num_intermediates, indices)
 
         x = self.stem(x)
 
@@ -311,7 +315,7 @@ class ConvNeXt(ImageEncoder):
             indices: Union[int, List[int]] = 1,
             prune_norm: bool = False,
     ) -> List[int]:
-        take_indices, max_index = feature_take_indices(len(self.stages), indices)
+        take_indices, max_index = feature_take_indices(self.num_intermediates, indices)
         prune_end = max_index < len(self.stages) - 1
         self.stages = self.stages[:max_index + 1]
         if prune_norm or prune_end:

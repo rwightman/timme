@@ -238,6 +238,7 @@ class Qwen3Vit(AttentionEncoder):
             has_cls_token=False,
             default_pool_type='avg',
             supports_variable_input=True,
+            intermediate_type='block',
         )
 
         self.init_weights()
@@ -321,7 +322,7 @@ class Qwen3Vit(AttentionEncoder):
         assert output_fmt in ('NCHW', 'NLC'), 'Output format must be one of NCHW or NLC.'
         reshape = output_fmt == 'NCHW'
         intermediates = []
-        take_indices, max_index = feature_take_indices(len(self.blocks), indices)
+        take_indices, max_index = feature_take_indices(self.num_intermediates, indices)
 
         x, rope, H, W = self._embed(x)
         B = x.shape[0]
@@ -354,8 +355,7 @@ class Qwen3Vit(AttentionEncoder):
 
         ``prune_norm`` is unused (no final norm).
         """
-        take_indices, max_index = feature_take_indices(len(self.blocks), indices)
-        self.blocks = self.blocks[:max_index + 1]
+        take_indices = super().prune_intermediate_layers(indices, prune_norm)
         if prune_head and self.merger is not None:
             self.merger = None
             self.output_pool = ''

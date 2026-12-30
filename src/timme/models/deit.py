@@ -24,7 +24,6 @@ import torch.nn as nn
 from timm.layers import resample_abs_pos_embed
 
 from ..arch import (
-    ArchTraits,
     DistilledImageClassifier,
     ImageClassifier,
     WeightLayout,
@@ -76,16 +75,7 @@ class VisionTransformerDistilled(VisionTransformer):
             embed_len += self.num_prefix_tokens
         self.pos_embed = nn.Parameter(torch.empty(1, embed_len, self.embed_dim, **dd))
 
-        # Traits: two prefix tokens now
-        self.traits = ArchTraits(
-            output_fmt='NLC',
-            output_dim=self.embed_dim,
-            num_prefix_tokens=2,
-            has_cls_token=True,
-            pool_include_prefix=self.cfg.pool_include_prefix,
-            default_pool_type='token',
-            supports_variable_input=self.cfg.dynamic_img_size,
-        )
+        self.traits.num_prefix_tokens = self.num_prefix_tokens
 
         self.weight_init_mode = 'reset' if parent_weight_init == 'skip' else parent_weight_init
         if parent_weight_init != 'skip':

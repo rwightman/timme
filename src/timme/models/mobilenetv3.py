@@ -184,6 +184,10 @@ class MobileNetV3(ImageEncoder):
     #   - no out_indices  -> calls _forward_features(x)
     #   - with out_indices -> calls forward_intermediates(x, indices=..., intermediates_only=True)
 
+    @property
+    def num_intermediates(self) -> int:
+        return len(self.stage_ends)
+
     def forward_intermediates(
             self,
             x: torch.Tensor,
@@ -201,7 +205,7 @@ class MobileNetV3(ImageEncoder):
         if extra_blocks:
             take_indices, max_index = feature_take_indices(len(self.blocks) + 1, indices)
         else:
-            take_indices, max_index = feature_take_indices(len(self.stage_ends), indices)
+            take_indices, max_index = feature_take_indices(self.num_intermediates, indices)
             take_indices = [self.stage_ends[i] for i in take_indices]
             max_index = self.stage_ends[max_index]
 
@@ -241,13 +245,14 @@ class MobileNetV3(ImageEncoder):
                 else self.conv_stem.out_channels
             )
         else:
-            take_indices, max_index = feature_take_indices(len(self.stage_ends), indices)
+            take_indices, max_index = feature_take_indices(self.num_intermediates, indices)
             num_chs = self.feature_info[max_index]['num_chs']
             max_index = self.stage_ends[max_index]
         if max_index < len(self.blocks):
             # features now end at the last kept tap
             self.traits.output_dim = num_chs
         self.blocks = self.blocks[:max_index]
+        self.stage_ends = [i for i in self.stage_ends if i <= max_index]
         return take_indices
 
 
