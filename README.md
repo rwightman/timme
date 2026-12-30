@@ -299,7 +299,22 @@ timme-eval-knn \
   --model vit_tiny_patch16_224 \
   --checkpoint output/ssl/model_best.pth.tar \
   --causal
+
+# Compare block outputs in one pass per batch, using a small class-balanced dataset
+timme-eval-knn \
+  --data-dir /data/imagenet-subset \
+  --model vit_base_patch16_224 \
+  --checkpoint output/ssl/last.pth.tar \
+  --causal --feature-layer 1 2 3 4 5 --feature-norm next \
+  --k 20 --use-weighted --amp --amp-dtype bfloat16
 ```
+
+`--feature-layer` takes the same zero-based indices as `forward_intermediates(indices=[...])`.
+Negative indices count from the end. With several indices, the app reports each layer's score
+and the best layer per k. The feature bank grows linearly with the number of layers.
+Use one index for the full evaluation. For NEPA training, set `--ssl.nepa_eval_layer 3`
+and `--ssl.nepa_eval_norm next` to evaluate the fourth block with the fifth block's input norm.
+Omitting the layer keeps final-feature evaluation. See [intermediate norms](ARCHITECTURE.md#intermediate-norms).
 
 `timme-eval-knn` pools with the encoder's default (`--feature-type` overrides it). It also uses `timme.create_encoder(...)` and normalizes task,
 DDP, and `torch.compile` checkpoint wrapper keys before loading into the bare

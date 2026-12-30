@@ -326,6 +326,8 @@ class SSLConfig:
         False  # If True, prefix tokens (CLS, reg) attend bidirectionally (slower custom mask)
     )
     nepa_eval_pool: str = 'avg'  # Feature pooling for kNN eval, 'avg' or 'last'
+    nepa_eval_layer: Optional[int] = None  # Zero-based block index, None uses the final features
+    nepa_eval_norm: str = 'final'  # Intermediate norm: 'none', 'layer', 'final', 'next'
     nepa_eval_bidirectional: bool = False  # Run kNN eval with full attention instead of the training causal mask
     # LeJEPA specific
     lejepa_proj_dim: int = 128
