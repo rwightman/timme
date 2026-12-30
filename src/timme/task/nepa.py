@@ -16,7 +16,7 @@ Optionally includes pixel-space prediction for hybrid embedding + pixel loss.
 """
 
 import logging
-from typing import Dict, List, Optional, Sequence, Tuple, Type, Union
+from typing import Any, Dict, List, Optional, Sequence, Tuple, Type, Union
 
 import torch
 import torch.nn as nn
@@ -45,8 +45,18 @@ def _resolve_encoder(model: nn.Module) -> nn.Module:
     return unwrap_model(getattr(model, 'encoder', model))
 
 
-def _is_supported_encoder(encoder: nn.Module) -> bool:
-    return all(hasattr(encoder, name) for name in ('patch_embed', '_pos_embed', '_forward_features'))
+def _check_encoder(encoder: nn.Module, causal: bool, prefix_bidirectional: bool) -> None:
+    traits = getattr(encoder, 'traits', None)
+    if (
+            traits is None or traits.intermediate_type != 'block'
+            or not hasattr(encoder, 'patch_embed') or not hasattr(encoder, '_pos_embed')
+    ):
+        raise TypeError(f'NEPA requires ViT/EVA-style patch and position embeddings, got {type(encoder).__name__}.')
+    if causal and not traits.supports_attn_mask:
+        if prefix_bidirectional:
+            raise ValueError('NEPA with bidirectional prefix tokens requires attn_mask support.')
+        if not traits.supports_is_causal:
+            raise ValueError('Causal NEPA requires is_causal or attn_mask support.')
 
 
 def _check_no_patch_drop(encoder: nn.Module) -> None:
@@ -371,15 +381,14 @@ def build_attn_mask(
 ) -> Tuple[Optional[torch.Tensor], bool]:
     """Resolve NEPA attention masking for an image batch as ``(attn_mask, is_causal)``.
 
-    Non-causal needs no mask, fully causal uses the fast ``is_causal`` path, and causal with bidirectional
-    prefix tokens needs an explicit mask.
+    Prefer native causal attention when available. Bidirectional prefix tokens need an explicit mask.
     """
     if not causal:
         return None, False
-    if not prefix_bidirectional:
+    if not prefix_bidirectional and encoder.traits.supports_is_causal:
         return None, True
     H, W = encoder.patch_embed.dynamic_feat_size((x.shape[2], x.shape[3]))
-    num_prefix = getattr(encoder, 'num_prefix_tokens', 1)
+    num_prefix = encoder.traits.num_prefix_tokens
     attn_mask = create_causal_mask(
         num_prefix + H * W,
         x.device,
@@ -388,6 +397,13 @@ def build_attn_mask(
         prefix_bidirectional=prefix_bidirectional,
     )
     return attn_mask, False
+
+
+def _attn_kwargs(attn_mask: Optional[torch.Tensor], is_causal: bool) -> Dict[str, Any]:
+    """Pass only the selected mask argument to blocks and forward_intermediates."""
+    if attn_mask is not None:
+        return dict(attn_mask=attn_mask)
+    return dict(is_causal=True) if is_causal else {}
 
 
 def forward_embeddings(
@@ -423,9 +439,7 @@ def forward_embeddings(
 
     do_checkpointing = getattr(encoder, 'grad_checkpointing', False) and not torch.jit.is_scripting()
     rope_mixed = getattr(encoder, 'rope_mixed', False)
-    blk_kwargs = {}
-    if attn_mask is not None or is_causal:
-        blk_kwargs.update(attn_mask=attn_mask, is_causal=is_causal)
+    blk_kwargs = _attn_kwargs(attn_mask, is_causal)
     for i, blk in enumerate(encoder.blocks):
         if rot_pos_embed is not None:
             blk_kwargs['rope'] = rot_pos_embed[i] if rope_mixed else rot_pos_embed
@@ -460,8 +474,7 @@ class NEPAFeatureModel(FeatureEvalModel):
             norm: str = 'final',
     ):
         encoder = _resolve_encoder(model)
-        if not _is_supported_encoder(encoder):
-            raise ValueError('NEPA feature extraction requires a ViT/EVA-style encoder.')
+        _check_encoder(encoder, causal, prefix_bidirectional)
         super().__init__(encoder, layers=layers, norm=norm)
         self.causal = causal
         self.prefix_bidirectional = prefix_bidirectional
@@ -473,8 +486,8 @@ class NEPAFeatureModel(FeatureEvalModel):
     def forward(self, input: torch.Tensor) -> Union[torch.Tensor, List[torch.Tensor]]:
         encoder = self.encoder
         attn_mask, is_causal = build_attn_mask(encoder, input, self.causal, self.prefix_bidirectional)
-        if self.layers:
-            return self._intermediates(encoder, input, attn_mask=attn_mask, is_causal=is_causal)
+        if self.feature_layers:
+            return self._intermediates(encoder, input, **_attn_kwargs(attn_mask, is_causal))
         return forward_embeddings(encoder, input, attn_mask=attn_mask, is_causal=is_causal)[1]
 
 
@@ -516,11 +529,7 @@ class NEPATrainableModule(nn.Module):
     ):
         super().__init__()
         encoder = _resolve_encoder(model)
-        if not _is_supported_encoder(encoder):
-            raise ValueError(
-                f"Model {model.__class__.__name__} must expose a timme ViT/EVA-style encoder with "
-                "'patch_embed', '_pos_embed', and '_forward_features'."
-            )
+        _check_encoder(encoder, causal, prefix_bidirectional)
         _check_no_patch_drop(encoder)
         if pixel_decoder is not None and not causal:
             raise ValueError('NEPA pixel prediction requires causal attention (shift=True).')
@@ -566,7 +575,7 @@ class NEPATrainableModule(nn.Module):
         if self.pixel_decoder is not None:
             # Predict pixels for next-patch prediction
             # Exclude prefix tokens (CLS, etc.) and last token (no next target)
-            num_prefix = getattr(encoder, 'num_prefix_tokens', 1)
+            num_prefix = encoder.traits.num_prefix_tokens
             patch_embeds = output_embeddings[:, num_prefix:-1, :]  # [B, N_patches-1, D]
             output['pixel_pred'] = self.pixel_decoder(patch_embeds)
 
@@ -650,10 +659,7 @@ class NEPATask(TrainingTask):
         super().__init__(device=device, dtype=dtype, verbose=verbose)
 
         encoder = _resolve_encoder(model)
-        if not _is_supported_encoder(encoder):
-            raise TypeError(
-                f"NEPATask requires a timme ViT/EVA-style encoder, got {model.__class__.__name__}."
-            )
+        _check_encoder(encoder, shift, prefix_bidirectional)
         if eval_pool not in ('avg', 'last'):
             raise ValueError(f"eval_pool must be 'avg' or 'last', got {eval_pool!r}")
 
@@ -668,7 +674,7 @@ class NEPATask(TrainingTask):
         self.prefix_bidirectional = prefix_bidirectional
 
         # Store num_prefix_tokens for excluding CLS/register tokens from prediction loss
-        self._num_prefix_tokens = getattr(encoder, 'num_prefix_tokens', 1)
+        self._num_prefix_tokens = encoder.traits.num_prefix_tokens
 
         # Build pixel decoder if config provided
         pixel_decoder = None

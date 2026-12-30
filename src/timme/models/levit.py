@@ -233,6 +233,10 @@ class Levit(ImageEncoder):
             x = self.stages(x)
         return x
 
+    @property
+    def num_intermediates(self) -> int:
+        return len(self.stages)
+
     def forward_intermediates(
             self,
             x: torch.Tensor,
@@ -244,7 +248,7 @@ class Levit(ImageEncoder):
     ) -> Union[List[torch.Tensor], Tuple[torch.Tensor, List[torch.Tensor]]]:
         assert output_fmt in ('NCHW',), 'Output shape must be NCHW.'
         intermediates: List[torch.Tensor] = []
-        take_indices, max_index = feature_take_indices(len(self.stages), indices)
+        take_indices, max_index = feature_take_indices(self.num_intermediates, indices)
 
         x = self.stem(x)
         B, C, H, W = x.shape
@@ -278,7 +282,7 @@ class Levit(ImageEncoder):
             indices: Union[int, List[int]] = 1,
             prune_norm: bool = False,
     ) -> List[int]:
-        take_indices, max_index = feature_take_indices(len(self.stages), indices)
+        take_indices, max_index = feature_take_indices(self.num_intermediates, indices)
         if max_index < len(self.stages) - 1:
             # features now end at the last kept tap
             self.traits.output_dim = self.feature_info[max_index]['num_chs']

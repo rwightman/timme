@@ -183,6 +183,10 @@ class CspNext(ImageEncoder):
             x = self.stages(x)
         return x
 
+    @property
+    def num_intermediates(self) -> int:
+        return len(self.stages) + 1
+
     def forward_intermediates(
             self,
             x: torch.Tensor,
@@ -195,7 +199,7 @@ class CspNext(ImageEncoder):
         """Index 0 is the stem output, index n is the output of stage n. ``norm`` is unused (no final norm)."""
         assert output_fmt in ('NCHW',), 'Output shape must be NCHW.'
         intermediates = []
-        take_indices, max_index = feature_take_indices(len(self.stages) + 1, indices)
+        take_indices, max_index = feature_take_indices(self.num_intermediates, indices)
 
         x = self.stem(x)
         if 0 in take_indices:
@@ -222,7 +226,7 @@ class CspNext(ImageEncoder):
             indices: Union[int, List[int]] = 1,
             prune_norm: bool = False,
     ) -> List[int]:
-        take_indices, max_index = feature_take_indices(len(self.stages) + 1, indices)
+        take_indices, max_index = feature_take_indices(self.num_intermediates, indices)
         self.stages = self.stages[:max_index]
         # features now end at the last kept tap
         self.traits.output_dim = self.feature_info.info[max_index]['num_chs']

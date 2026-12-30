@@ -1,6 +1,6 @@
 """ArchTraits — declarative per-architecture properties.
 
-Set at construction by the encoder, used by heads (and ImageClassifier)
+Set at construction by the encoder, used by heads, classifiers and tasks
 for compatibility checks instead of runtime ``isinstance`` introspection.
 """
 
@@ -26,3 +26,7 @@ class ArchTraits:
     pool_include_prefix: bool = False
     default_pool_type: str = 'avg'
     supports_variable_input: bool = False
+    intermediate_type: Literal['block', 'stage'] = 'stage'
+    # Caller-supplied attention arguments supported by both forward and forward_intermediates.
+    supports_attn_mask: bool = False
+    supports_is_causal: bool = False

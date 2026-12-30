@@ -26,6 +26,8 @@ def test_encoder_attention_matches_timm(name: str, size: int, backend: str) -> N
     kwargs = dict(_SMALL, img_size=size)
     ref = timm.create_model(name, **kwargs, **(dict(attn_backend=backend) if _HAS_FLEX else {})).eval()
     encoder = timme.create_encoder(name, attn_backend=backend, **kwargs).eval()
+    assert encoder.traits.supports_attn_mask
+    assert encoder.traits.supports_is_causal == (name != _NAFLEX)
     entry, _, _ = _factory._resolve(name)
     encoder.load_state_dict(_factory._make_filter_fn(entry, 'encoder')(ref.state_dict(), encoder))
     if _HAS_FLEX:
@@ -68,6 +70,8 @@ def test_tower_attention_backends(name: str, kwargs: dict) -> None:
     ref = timm.create_model(name, **kwargs).eval()
     model = timme.create_model(name, attn_backend='eager', **kwargs).eval()
     encoder = timme.create_encoder(name, output_pool='', attn_backend='eager', **kwargs).eval()
+    assert not encoder.traits.supports_attn_mask
+    assert not encoder.traits.supports_is_causal
     encoder.load_state_dict(ref.encoder.state_dict())
     model.encoder.load_state_dict(ref.encoder.state_dict())
     assert type(encoder.cfg).from_json(encoder.cfg.to_json()) == encoder.cfg

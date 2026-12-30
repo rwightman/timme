@@ -242,6 +242,7 @@ class Gemma4Vit(AttentionEncoder):
             # expose 'avg' as the classifier-friendly default for head builders.
             default_pool_type='avg',
             supports_variable_input=True,
+            intermediate_type='block',
         )
 
         self.weight_init_mode = 'reset' if cfg.weight_init == 'skip' else cfg.weight_init
@@ -403,7 +404,7 @@ class Gemma4Vit(AttentionEncoder):
         """
         assert output_fmt in ('NCHW', 'NLC'), 'Output format must be one of NCHW or NLC.'
         reshape = output_fmt == 'NCHW'
-        take_indices, max_index = feature_take_indices(len(self.blocks), indices)
+        take_indices, max_index = feature_take_indices(self.num_intermediates, indices)
 
         if isinstance(x, dict):
             patch_coord = x.get('patch_coord', patch_coord)
@@ -449,15 +450,6 @@ class Gemma4Vit(AttentionEncoder):
         if intermediates_only:
             return intermediates
         return x, intermediates
-
-    def prune_intermediate_layers(
-            self,
-            indices: Union[int, List[int]] = 1,
-            prune_norm: bool = False,
-    ) -> List[int]:
-        take_indices, max_index = feature_take_indices(len(self.blocks), indices)
-        self.blocks = self.blocks[:max_index + 1]
-        return take_indices
 
     def forward(
             self,

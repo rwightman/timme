@@ -164,6 +164,10 @@ class LCNetV2(ImageEncoder):
             x = self.stages(x)
         return x
 
+    @property
+    def num_intermediates(self) -> int:
+        return len(self.stages)
+
     def forward_intermediates(
             self,
             x: torch.Tensor,
@@ -176,7 +180,7 @@ class LCNetV2(ImageEncoder):
         """Index n is the output of stage n (no stem tap). ``norm`` is unused (no final norm)."""
         assert output_fmt in ('NCHW',), 'Output shape must be NCHW.'
         intermediates = []
-        take_indices, max_index = feature_take_indices(len(self.stages), indices)
+        take_indices, max_index = feature_take_indices(self.num_intermediates, indices)
 
         x = self.stem(x)
         if torch.jit.is_scripting() or not stop_early:  # can't slice blocks in torchscript
@@ -201,7 +205,7 @@ class LCNetV2(ImageEncoder):
             indices: Union[int, List[int]] = 1,
             prune_norm: bool = False,
     ) -> List[int]:
-        take_indices, max_index = feature_take_indices(len(self.stages), indices)
+        take_indices, max_index = feature_take_indices(self.num_intermediates, indices)
         self.stages = self.stages[:max_index + 1]
         # features now end at the last kept tap
         self.traits.output_dim = self.feature_info.info[max_index]['num_chs']

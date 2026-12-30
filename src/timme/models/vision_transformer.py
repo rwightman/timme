@@ -303,6 +303,9 @@ class VisionTransformer(AttentionEncoder):
             pool_include_prefix=cfg.pool_include_prefix,
             default_pool_type='token' if cfg.class_token else 'avg',
             supports_variable_input=cfg.dynamic_img_size,
+            intermediate_type='block',
+            supports_attn_mask=True,
+            supports_is_causal=True,
         )
 
         self.weight_init_mode = 'reset' if cfg.weight_init == 'skip' else cfg.weight_init
@@ -516,7 +519,7 @@ class VisionTransformer(AttentionEncoder):
         assert output_fmt in ('NCHW', 'NLC'), 'Output format must be one of NCHW or NLC.'
         reshape = output_fmt == 'NCHW'
         intermediates = []
-        take_indices, max_index = feature_take_indices(len(self.blocks), indices)
+        take_indices, max_index = feature_take_indices(self.num_intermediates, indices)
 
         B, _, height, width = x.shape
         x = self.patch_embed(x)
@@ -571,17 +574,6 @@ class VisionTransformer(AttentionEncoder):
 
         x = self.norm(x)
         return x, intermediates
-
-    def prune_intermediate_layers(
-            self,
-            indices: Union[int, List[int]] = 1,
-            prune_norm: bool = False,
-    ) -> List[int]:
-        take_indices, max_index = feature_take_indices(len(self.blocks), indices)
-        self.blocks = self.blocks[:max_index + 1]
-        if prune_norm:
-            self.norm = nn.Identity()
-        return take_indices
 
 
 # ======================================================================

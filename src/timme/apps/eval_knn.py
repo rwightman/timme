@@ -361,11 +361,9 @@ def extract_features(
 
             with amp_autocast():
                 features = model(images)
-                if isinstance(features, list) and len(getattr(model, 'layers', ())) > 1:
+                if isinstance(features, list):
                     features = torch.stack([pool_features(f, encoder, feature_type) for f in features], dim=1)
                 else:
-                    if isinstance(features, (tuple, list)):
-                        features = features[0]
                     features = pool_features(features, encoder, feature_type)
                 features = F.normalize(features.float(), dim=-1)
 
@@ -423,7 +421,7 @@ def main():
         feature_type = feature_type or 'avg'
     else:
         feature_model = FeatureEvalModel(model, layers=args.feature_layer, norm=args.feature_norm)
-    layers = feature_model.layers
+    layers = feature_model.feature_layers
     _logger.info(f"Feature pooling: {feature_type or 'encoder default'}, causal: {args.causal}")
     if layers:
         _logger.info(f'Feature layers: {layers}, norm: {args.feature_norm}')

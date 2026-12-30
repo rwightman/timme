@@ -54,9 +54,24 @@ returns a dictionary and the classifier passes `patches` and `patch_valid` to th
 pools its own inputs. For example, distilled DeiT selects the class and distillation tokens separately.
 Distilled training returns both predictions and evaluation averages them.
 
+### Intermediate features and attention masks
+
+`encoder.traits.intermediate_type` describes what each index selects. ViT exposes individual
+transformer blocks (`'block'`). ResNet and LeViT expose stage outputs (`'stage'`), which can
+include a stem. LeViT can return final tokens in NLC format while its stage outputs are NCHW.
+
+Use `encoder.num_intermediates` for the current number of selectable outputs, independent of
+`out_indices`. After pruning a 12-block ViT with `prune_intermediate_layers([3])`, this count is
+4 and index `-1` selects block 3. The original count remains available as `len(encoder.feature_info)`.
+
+`supports_is_causal` and `supports_attn_mask` describe the arguments callers can pass to both
+`forward` and `forward_intermediates`. NEPA prefers native causal attention and falls back to an
+explicit mask. Bidirectional prefix attention requires an explicit mask. Training also requires
+access to the patch embeddings before position information is added.
+
 ### Intermediate norms
 
-Transformer encoders accept a normalization mode for `forward_intermediates`. For example, to
+Block-based encoders accept a normalization mode for `forward_intermediates`. For example, to
 read the fourth block of a causally trained ViT at the input to the fifth block's attention, use
 
 ```python

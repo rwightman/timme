@@ -13,6 +13,7 @@ def test_meta_device_construction(name):
     with torch.device('meta'):
         model = timme.create_model(name)
     assert model.encoder.output_dim > 0
+    assert model.encoder.num_intermediates == len(model.encoder.feature_info)
 
 
 def _timm_name(name):
@@ -73,10 +74,15 @@ def test_prune_intermediate_layers(name, indices, num_chs):
     x = torch.randn(1, 3, 224, 224)
     with torch.no_grad():
         ref = encoder.forward_intermediates(x, indices=indices, intermediates_only=True)
-    encoder.prune_intermediate_layers(indices)
+    assert encoder.traits.intermediate_type == 'stage'
+    original = len(encoder.feature_info)
+    assert encoder.num_intermediates == original
+    selected = encoder.prune_intermediate_layers(indices)
+    assert encoder.num_intermediates == max(selected) + 1
+    assert len(encoder.feature_info) == original
     assert encoder.output_dim == num_chs
     with torch.no_grad():
-        out = encoder.forward_intermediates(x, indices=indices, intermediates_only=True)
+        out = encoder.forward_intermediates(x, indices=[-1], intermediates_only=True)
         final = encoder(x)
     torch.testing.assert_close(out[-1], ref[-1])
     assert out[-1].shape[1 if out[-1].ndim == 4 else -1] == num_chs
@@ -281,6 +287,8 @@ def test_encoder_safetensors(tmp_path):
 @torch.no_grad()
 def test_intermediate_norms(name: str, kwargs: dict):
     encoder = timme.create_encoder(name, depth=2, embed_dim=64, num_heads=4, **kwargs).eval()
+    assert encoder.traits.intermediate_type == 'block'
+    assert encoder.num_intermediates == 2
     encoder.blocks[1].norm1.weight.uniform_(0.1, 0.9)
     images = torch.randn(2, 3, 96, 96)
     opts = dict(indices=[0, -1], output_fmt='NLC', intermediates_only=True)
@@ -295,6 +303,9 @@ def test_intermediate_norms(name: str, kwargs: dict):
     torch.testing.assert_close(final[-1], expected_last)
     layer = encoder.forward_intermediates(images, norm='layer', **opts)
     torch.testing.assert_close(layer[0], torch.nn.functional.layer_norm(raw[0], (64,)))
+    encoder.prune_intermediate_layers([0])
+    assert encoder.num_intermediates == 1
+    assert len(encoder.feature_info) == 2
 
 
 def test_intermediate_norm_errors():

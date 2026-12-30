@@ -507,6 +507,8 @@ class NaFlexVit(AttentionEncoder):
             pool_include_prefix=cfg.pool_include_prefix,
             default_pool_type=cfg.global_pool or 'avg',
             supports_variable_input=True,
+            intermediate_type='block',
+            supports_attn_mask=True,
         )
 
         self.weight_init_mode = cfg.weight_init
@@ -842,7 +844,7 @@ class NaFlexVit(AttentionEncoder):
         assert output_fmt in ('NCHW', 'NLC'), 'Output format must be one of NCHW or NLC.'
         reshape = output_fmt == 'NCHW'
         drop_active = self.patch_drop.training and self.patch_drop.prob > 0
-        take_indices, max_index = feature_take_indices(len(self.blocks), indices)
+        take_indices, max_index = feature_take_indices(self.num_intermediates, indices)
         if isinstance(x, dict):
             patch_coord = x['patch_coord']
             patch_valid = x.get('patch_valid', patch_valid)
@@ -916,17 +918,6 @@ class NaFlexVit(AttentionEncoder):
         if intermediates_only:
             return intermediates
         return x, intermediates
-
-    def prune_intermediate_layers(
-            self,
-            indices: Union[int, List[int]] = 1,
-            prune_norm: bool = False,
-    ) -> List[int]:
-        take_indices, max_index = feature_take_indices(len(self.blocks), indices)
-        self.blocks = self.blocks[:max_index + 1]
-        if prune_norm:
-            self.norm = nn.Identity()
-        return take_indices
 
     def forward(
             self,

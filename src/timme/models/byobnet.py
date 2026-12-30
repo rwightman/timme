@@ -271,6 +271,10 @@ class ByobNet(ImageEncoder):
         x = self.final_conv(x)
         return x
 
+    @property
+    def num_intermediates(self) -> int:
+        return len(self.stage_ends)
+
     def forward_intermediates(
             self,
             x: torch.Tensor,
@@ -298,7 +302,7 @@ class ByobNet(ImageEncoder):
         """
         assert output_fmt in ('NCHW',), 'Output shape must be NCHW.'
         intermediates: List[torch.Tensor] = []
-        take_indices, max_index = feature_take_indices(len(self.stage_ends), indices)
+        take_indices, max_index = feature_take_indices(self.num_intermediates, indices)
         take_indices = [self.stage_ends[i] for i in take_indices]
         max_index = self.stage_ends[max_index]
 
@@ -341,16 +345,17 @@ class ByobNet(ImageEncoder):
             indices: Union[int, List[int]] = 1,
             prune_norm: bool = False,
     ) -> List[int]:
-        take_indices, max_index = feature_take_indices(len(self.stage_ends), indices)
+        take_indices, max_index = feature_take_indices(self.num_intermediates, indices)
         num_chs = self.feature_info[max_index]['num_chs']
-        max_index = self.stage_ends[max_index]
-        self.stages = self.stages[:max_index]  # truncate blocks w/ stem as idx 0
-        if max_index < self.stage_ends[-1]:
+        last_stage = self.stage_ends[max_index]
+        self.stages = self.stages[:last_stage]  # truncate blocks w/ stem as idx 0
+        if last_stage < self.stage_ends[-1]:
             self.final_conv = nn.Identity()
             # features now end at the last kept tap
             self.traits.output_dim = num_chs
-        if max_index == 0 and isinstance(self.stem, Stem):
+        if last_stage == 0 and isinstance(self.stem, Stem):
             self.stem.prune_to_tap()  # stem feature may be taken before the final stem conv / pool
+        self.stage_ends = self.stage_ends[:max_index + 1]
         return take_indices
 
 

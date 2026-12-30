@@ -232,6 +232,7 @@ class DeepseekVit(AttentionEncoder):
             has_cls_token=False,
             default_pool_type='avg',
             supports_variable_input=True,
+            intermediate_type='block',
         )
 
         self.init_weights()
@@ -313,7 +314,7 @@ class DeepseekVit(AttentionEncoder):
         assert output_fmt in ('NCHW', 'NLC'), 'Output format must be one of NCHW or NLC.'
         reshape = output_fmt == 'NCHW'
         intermediates = []
-        take_indices, max_index = feature_take_indices(len(self.blocks), indices)
+        take_indices, max_index = feature_take_indices(self.num_intermediates, indices)
 
         x, rope, H, W = self._embed(x)
         B = x.shape[0]
@@ -343,10 +344,7 @@ class DeepseekVit(AttentionEncoder):
             prune_head: bool = True,
     ) -> List[int]:
         """Prune blocks, the final norm and/or the native projector."""
-        take_indices, max_index = feature_take_indices(len(self.blocks), indices)
-        self.blocks = self.blocks[:max_index + 1]
-        if prune_norm:
-            self.norm = nn.Identity()
+        take_indices = super().prune_intermediate_layers(indices, prune_norm)
         if prune_head and self.aligner is not None:
             self.aligner = None
             self.output_pool = ''
