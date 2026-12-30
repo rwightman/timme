@@ -1,6 +1,6 @@
 # timme — timm, evolved
 
-`timme` is an experimental refactor of [timm](https://github.com/huggingface/pytorch-image-models) that splits every image model into a reusable **encoder** and a separate **head**. It's a thin layer on top of timm — for now it reuses timm's blocks, layers, hub integration, and pretrained-weight infrastructure, while exposing a cleaner API for feature extraction, head swapping, and weight remapping.
+`timme` is an experimental refactor of [timm](https://github.com/huggingface/pytorch-image-models) that splits every image model into a reusable **encoder** and a separate **head**. It's a thin layer on top of timm that reuses timm's blocks, layers, hub integration, and pretrained-weight infrastructure, while exposing a cleaner API for feature extraction, head swapping, and weight remapping.
 
 > **Status:** alpha / proof-of-concept. 15 model families wired (~169 variants). The shape of the public API is settling but not stable. Not production-ready.
 
@@ -366,21 +366,24 @@ Native apps currently include:
 - `timme.apps.eval_knn` / `timme-eval-knn`: encoder-native k-NN representation eval.
 - `timme.apps.sweep` / `timme-sweep`: lightweight config sweep runner.
 
-## What's not implemented yet
+## Scope and Direction
 
-- The remaining ~80 timm families. Each one needs the same wiring: encoder class + `WeightLayout` + builder + `register_family(...)`.
-- Many advanced application scripts from timm/OpenCLIP are not ported yet. Classification and SSL task apps are the active native paths.
-- Standalone hub story. timme reuses `timm.models._registry` for pretrained_cfg metadata and `timm.models._builder.load_pretrained` for downloads, so it depends on timm's hub integration today.
-- Most layer primitives still come from `timm.layers`. The local `timme.layers` package handles patch masking and selection.
+`timme` is an experimental companion to [timm](https://github.com/huggingface/pytorch-image-models).
+timm is a mature, widely used library with a strong emphasis on stability and backwards compatibility.
+timme provides a place to explore new ideas with fewer constraints on API design, model architecture,
+and training infrastructure.
 
-## Roadmap
+The intent is to continue building on timm's extensive collection of layers, model components, and
+pretrained weights. Ideas that prove useful here may find their way back into timm.
 
-The plan is for timme to grow into a fully standalone replacement for timm. Near-term priorities:
+### Current areas of interest
 
-1. **More families** — work through the rest of timm's model zoo, prioritizing actively-developed ones.
-2. **Vendor / fork shared layers** as needed — the runtime dep on timm is fine for v0 but limits independent evolution.
-3. **More native apps** — extend the task app base toward additional workflows.
-4. **Hub integration** — read pretrained metadata from timme's own registry instead of borrowing timm's.
+- **Model composition** — reusable encoders, interchangeable heads, and more flexible feature extraction.
+- **Training infrastructure** — task-oriented training and evaluation, distributed training, and compilation.
+- **Representation learning** — self-supervised learning, masked image modeling, and other pretraining approaches.
+- **Model coverage** — expanding support for architectures of interest as needed.
+
+Expect experimentation, occasional breaking changes, and some ideas that go nowhere.
 
 ## License
 
