@@ -5,7 +5,6 @@ import pytest
 import torch
 
 import timme
-from timme.apps.eval_knn import unwrap_encoder_state_dict
 from timme.arch import ImageClassifier, ImageEncoder, clean_state_dict
 from timme.engine.config import DeviceConfig, ModelConfig
 from timme.engine.device import DeviceEnv
@@ -116,27 +115,17 @@ def test_clean_state_dict_strips_compile_and_ddp_wrappers():
     assert list(normalized) == ['blocks.0.norm.weight']
 
 
-def test_eval_knn_checkpoint_keys_normalize_to_bare_encoder():
-    state_dict = OrderedDict([
-        ('model.patch_embed.proj.weight', torch.ones(1)),
-        ('projector.0.weight', torch.zeros(1)),
-    ])
-    normalized = unwrap_encoder_state_dict(state_dict)
-    assert list(normalized) == ['patch_embed.proj.weight']
-
-    state_dict = OrderedDict([
-        ('module._orig_mod.model.encoder.blocks.0._orig_mod.norm.weight', torch.ones(1)),
-        ('module._orig_mod.model.head.fc.weight', torch.zeros(1)),
-    ])
-    normalized = unwrap_encoder_state_dict(state_dict)
-    assert list(normalized) == ['blocks.0.norm.weight']
-
-    state_dict = OrderedDict([
-        ('model.encoder.patch_embed.proj.weight', torch.ones(1)),
-        ('model.head.fc.weight', torch.zeros(1)),
-    ])
-    normalized = unwrap_encoder_state_dict(state_dict)
-    assert list(normalized) == ['patch_embed.proj.weight']
+@pytest.mark.parametrize('prefix', ['model.', 'module._orig_mod.model.encoder.', 'trainable_module.model.encoder.'])
+def test_eval_knn_checkpoint_keys_normalize_to_bare_encoder(tmp_path, prefix: str) -> None:
+    kwargs = dict(img_size=32, depth=1, embed_dim=64, num_heads=4)
+    encoder = timme.create_encoder('vit_tiny_patch16_224', **kwargs)
+    sd = {prefix + k.replace('blocks.0.', 'blocks.0._orig_mod.'): v for k, v in encoder.state_dict().items()}
+    sd['projector.0.weight'] = torch.zeros(1)
+    sd['model.head.fc.weight'] = torch.zeros(1)
+    path = tmp_path / 'encoder.pth'
+    torch.save(sd, path)
+    loaded = timme.create_encoder('vit_tiny_patch16_224', checkpoint_path=path, checkpoint_strict=True, **kwargs)
+    torch.testing.assert_close(loaded.state_dict(), encoder.state_dict())
 
 
 def test_lejepa_knn_eval_pools_cnn_feature_maps():
@@ -159,6 +148,8 @@ def test_lejepa_knn_eval_pools_cnn_feature_maps():
     (dict(img_size=32), (3, 32, 32)),
     (dict(input_size=(3, 32, 48), img_size=64), (3, 32, 48)),
     (dict(model_kwargs={'img_size': 48}), (3, 48, 48)),
+    (dict(in_chans=1), (1, 224, 224)),
+    (dict(model_kwargs={'img_size': 32, 'in_chans': 1}), (1, 32, 32)),
 ])
 def test_ssl_encoder_matches_loader_size(kwargs: dict, size: tuple) -> None:
     encoder, data_config = create_train_model(
@@ -168,4 +159,5 @@ def test_ssl_encoder_matches_loader_size(kwargs: dict, size: tuple) -> None:
         target='encoder',
     )
     assert data_config['input_size'] == size
+    assert len(data_config['mean']) == len(data_config['std']) == size[0]
     assert encoder(torch.randn(1, *size)).shape[1] == 1 + size[1] * size[2] // 256

@@ -24,6 +24,7 @@ Weight loading chain:
 
 from __future__ import annotations
 
+import logging
 import os
 from dataclasses import dataclass
 from fnmatch import fnmatch
@@ -37,6 +38,9 @@ from timm.models._helpers import load_state_dict as load_checkpoint_state_dict
 from timm.models._registry import get_pretrained_cfg, split_model_name_tag
 
 from ..arch import ImageEncoder, ImageClassifier, WeightLayout, clean_state_dict, remap_state_dict
+
+
+_logger = logging.getLogger(__name__)
 
 
 # ---------------------------------------------------------------------------
@@ -333,25 +337,25 @@ def _apply_local_checkpoint(
         entry: _FamilyEntry,
         path: str,
         target: str = 'classifier',
+        use_ema: bool = False,
+        strict: bool = False,
 ) -> None:
     """Load a local checkpoint (timm or native timme) through the filter chain."""
-    try:
-        sd = load_checkpoint_state_dict(path, use_ema=False, device='cpu', weights_only=True)
-    except Exception:
-        sd = load_checkpoint_state_dict(path, use_ema=False, device='cpu', weights_only=False)
-    filter_fn = _make_filter_fn(entry, target=target)
-    sd = filter_fn(sd, model)
-    if target == 'classifier':
-        model_sd = model.state_dict()
+    sd = load_checkpoint_state_dict(path, use_ema=use_ema, device='cpu', weights_only=True)
+    sd = _make_filter_fn(entry, target=target)(sd, model)
+    model_sd = model.state_dict()
+    if target == 'classifier' and not strict:
         # Drop head weights with mismatched class count when initializing a classifier from another checkpoint.
         sd = {
             k: v
             for k, v in sd.items()
             if not (k.startswith(('head.', 'head_dist.')) and k in model_sd and v.shape != model_sd[k].shape)
         }
-    result = model.load_state_dict(sd, strict=False)
+    if model_sd.keys().isdisjoint(sd):
+        raise RuntimeError(f'No matching {target} weights in checkpoint {path!r}.')
+    result = model.load_state_dict(sd, strict=strict)
     if result.missing_keys:
-        print(f'[timme] missing keys on local checkpoint load: {result.missing_keys[:5]}...')
+        _logger.warning('Missing keys on local checkpoint load: %s', result.missing_keys[:5])
 
 
 # ---------------------------------------------------------------------------
@@ -367,12 +371,16 @@ def create_encoder(
         out_indices: Optional[Union[int, Tuple[int, ...]]] = None,
         checkpoint_path: Optional[str] = None,
         cache_dir: Optional[Union[str, "os.PathLike[str]"]] = None,
+        checkpoint_use_ema: bool = False,
+        checkpoint_strict: bool = False,
         **kwargs,
 ) -> ImageEncoder:
     """Create an image encoder (no classification head).
 
     With out_indices set, forward() returns intermediate features — this
-    replaces the old `features_only=True` wrapper.
+    replaces the old `features_only=True` wrapper. Local checkpoints take precedence
+    over pretrained weights. Set checkpoint_use_ema to prefer EMA weights when
+    available and checkpoint_strict to require all encoder keys.
     """
     if isinstance(out_indices, int):
         out_indices = tuple(range(-out_indices, 0))
@@ -392,7 +400,11 @@ def create_encoder(
     encoder.pretrained_cfg = pcfg
     encoder.default_cfg = pcfg
 
-    if pretrained and pcfg:
+    if checkpoint_path:
+        _apply_local_checkpoint(
+            encoder, entry, checkpoint_path, target='encoder', use_ema=checkpoint_use_ema, strict=checkpoint_strict,
+        )
+    elif pretrained and pcfg:
         adjusted_pcfg = _adjust_pretrained_cfg(pcfg, entry.weight_layout, target='encoder')
         filter_fn = _make_filter_fn(entry, target='encoder')
         # For encoder-only, strip classifier key — there's no head to load.
@@ -406,8 +418,6 @@ def create_encoder(
             strict=False,
             cache_dir=cache_dir,
         )
-    elif checkpoint_path:
-        _apply_local_checkpoint(encoder, entry, checkpoint_path, target='encoder')
 
     return encoder
 
@@ -425,12 +435,16 @@ def create_model(
         # Compat
         features_only: bool = False,
         out_indices: Optional[Union[int, Tuple[int, ...]]] = None,
+        checkpoint_use_ema: bool = False,
+        checkpoint_strict: bool = False,
         **kwargs,
 ) -> Union[ImageClassifier, ImageEncoder]:
     """Create a classification model (encoder + head).
 
     Backward-compatible with timm1's create_model. features_only=True delegates
-    to create_encoder(), matching the old FeatureListNet behavior.
+    to create_encoder(), matching the old FeatureListNet behavior. Local checkpoints
+    take precedence over pretrained weights. Set checkpoint_use_ema to prefer EMA
+    weights when available and checkpoint_strict to require a matching classifier.
     """
     if features_only:
         if out_indices is None:
@@ -442,6 +456,8 @@ def create_model(
             pretrained_cfg_overlay=pretrained_cfg_overlay,
             out_indices=out_indices,
             checkpoint_path=checkpoint_path,
+            checkpoint_use_ema=checkpoint_use_ema,
+            checkpoint_strict=checkpoint_strict,
             cache_dir=cache_dir,
             **kwargs,
         )
@@ -465,7 +481,9 @@ def create_model(
     model.pretrained_cfg = adjusted_pcfg
     model.default_cfg = adjusted_pcfg
 
-    if pretrained and pcfg:
+    if checkpoint_path:
+        _apply_local_checkpoint(model, entry, checkpoint_path, use_ema=checkpoint_use_ema, strict=checkpoint_strict)
+    elif pretrained and pcfg:
         filter_fn = _make_filter_fn(entry)
         load_pretrained(
             model,
@@ -476,7 +494,5 @@ def create_model(
             strict=True,
             cache_dir=cache_dir,
         )
-    elif checkpoint_path:
-        _apply_local_checkpoint(model, entry, checkpoint_path)
 
     return model

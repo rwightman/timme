@@ -22,9 +22,8 @@ from functools import partial
 import torch
 import torch.nn.parallel
 
-from timm.data import create_dataset, create_loader, resolve_data_config, MultiLabelTarget, RealLabelsImagenet
+from timm.data import create_dataset, create_loader, MultiLabelTarget, RealLabelsImagenet
 from timm.layers import apply_test_time_pool, set_fast_norm
-from timm.models import load_checkpoint
 from timm.task.evaluator import ClassificationEvaluator, MultiLabelClassificationEvaluator
 from timm.utils import (
     AverageMeter,
@@ -37,6 +36,7 @@ from timm.utils import (
     reparameterize_model,
 )
 from timme import create_model, is_registered, list_models
+from timme.engine.model import model_input_kwargs, resolve_input_config
 
 
 try:
@@ -497,27 +497,21 @@ def validate(args):
         set_fast_norm()
 
     # create model
-    in_chans = 3
-    if args.in_chans is not None:
-        in_chans = args.in_chans
-    elif args.input_size is not None:
-        in_chans = args.input_size[0]
-
+    model_kwargs = model_input_kwargs(args)
     model = create_model(
         args.model,
         pretrained=args.pretrained,
         num_classes=args.num_classes,
-        in_chans=in_chans,
+        checkpoint_path=args.checkpoint,
+        checkpoint_use_ema=args.use_ema,
+        checkpoint_strict=True,
         global_pool=args.gp,
         scriptable=args.torchscript,
-        **args.model_kwargs,
+        **model_kwargs,
     )
     if args.num_classes is None:
         assert hasattr(model, 'num_classes'), 'Model must have `num_classes` attr if not set on cmd line/config.'
         args.num_classes = model.num_classes
-
-    if args.checkpoint:
-        load_checkpoint(model, args.checkpoint, args.use_ema)
 
     if args.reparam:
         model = reparameterize_model(model)
@@ -525,12 +519,7 @@ def validate(args):
     param_count = sum([m.numel() for m in model.parameters()])
     _logger.info('Model %s created, param count: %d' % (args.model, param_count))
 
-    data_config = resolve_data_config(
-        vars(args),
-        model=model,
-        use_test_size=not args.use_train_size,
-        verbose=True,
-    )
+    data_config = resolve_input_config(args, model, model_kwargs, use_test_size=not args.use_train_size, verbose=True)
     test_time_pool = False
     if args.test_pool:
         model, test_time_pool = apply_test_time_pool(model, data_config)
@@ -807,6 +796,7 @@ def main():
         # validate all checkpoints in a path with same model
         checkpoints = glob.glob(args.checkpoint + '/*.pth.tar')
         checkpoints += glob.glob(args.checkpoint + '/*.pth')
+        checkpoints += glob.glob(args.checkpoint + '/*.safetensors')
         model_names = list_models(args.model)
         model_cfgs = [(args.model, c) for c in sorted(checkpoints, key=natural_key)]
     else:

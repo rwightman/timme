@@ -229,3 +229,41 @@ def test_top_level_exports_match_models_package():
 
     for name in models_pkg.__all__:
         assert hasattr(timme, name), f'timme missing top-level export {name}'
+
+
+def test_checkpoint_ema_and_grid_resize(tmp_path):
+    name = 'vit_tiny_patch16_224'
+    kwargs = dict(depth=1, embed_dim=64, num_heads=4)
+    model = timme.create_model(name, num_classes=2, img_size=32, **kwargs)
+    sd = model.state_dict()
+    key = 'encoder.cls_token'
+    ema = {**sd, key: torch.ones_like(sd[key])}
+    path = tmp_path / 'checkpoint.pth'
+    torch.save(dict(state_dict=sd, state_dict_ema=ema), path)
+    kwargs.update(checkpoint_path=path, img_size=64, checkpoint_strict=True)
+    encoder = timme.create_encoder(name, checkpoint_use_ema=True, **kwargs)
+    assert encoder.pos_embed.shape[1] == 17
+    torch.testing.assert_close(encoder.cls_token, ema[key])
+    classifier = timme.create_model(name, num_classes=2, **kwargs)
+    torch.testing.assert_close(classifier.encoder.cls_token, sd[key])
+    assert classifier.encoder.pos_embed.shape[1] == 17
+    with pytest.raises(RuntimeError, match='size mismatch'):
+        timme.create_model(name, num_classes=3, **kwargs)
+
+
+def test_local_checkpoint_rejects_unsafe_pickle(tmp_path):
+    path = tmp_path / 'weights.pth'
+    # A harmless, non-allowlisted object must not trigger a retry with unrestricted pickle.
+    torch.save({'state_dict': {}, 'extra': object()}, path)
+    with pytest.raises(RuntimeError, match='weights_only'):
+        timme.create_encoder('vit_tiny_patch16_224', depth=1, checkpoint_path=path)
+
+
+def test_encoder_safetensors(tmp_path):
+    safetensors = pytest.importorskip('safetensors.torch')
+    name = 'vit_tiny_patch16_224'
+    encoder = timme.create_encoder(name, depth=1, img_size=32)
+    path = tmp_path / 'encoder.safetensors'
+    safetensors.save_file(encoder.state_dict(), path)
+    loaded = timme.create_encoder(name, depth=1, img_size=32, checkpoint_path=path, checkpoint_use_ema=True)
+    torch.testing.assert_close(loaded.state_dict(), encoder.state_dict())

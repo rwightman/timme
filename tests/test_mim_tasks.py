@@ -5,7 +5,6 @@ import torch
 import torch.nn.functional as F
 
 import timme
-from timme.apps.eval_knn import unwrap_encoder_state_dict
 from timme.layers import scatter_patch_tokens, select_patch_tokens
 from timme.task import IBOTTask, MAETask, SimMIMTask
 from timme.task.nepa import patchify
@@ -35,7 +34,7 @@ def test_patch_token_restore() -> None:
     ('naflexvit_base_patch16_gap', 16),
 ])
 @pytest.mark.parametrize('mae', [True, False])
-def test_masked_reconstruction(model_name: str, patch: int, mae: bool) -> None:
+def test_masked_reconstruction(model_name: str, patch: int, mae: bool, tmp_path) -> None:
     size = (2 * patch, 4 * patch)
     encoder = _encoder(model_name, img_size=size, mask_token=not mae)
     if mae:
@@ -62,7 +61,10 @@ def test_masked_reconstruction(model_name: str, patch: int, mae: bool) -> None:
     assert not result['output'].grad[~mask].count_nonzero()
     assert mask_token.grad.isfinite().all() and mask_token.grad.count_nonzero()
     assert task.get_eval_task()(images, torch.arange(2))['features'].shape == (2, 64)
-    assert unwrap_encoder_state_dict(task.get_checkpoint_state()['state_dict']).keys() == encoder.state_dict().keys()
+    path = tmp_path / 'mim.pth'
+    torch.save(task.get_checkpoint_state(), path)
+    loaded = _encoder(model_name, img_size=size, mask_token=not mae, checkpoint_path=path, checkpoint_strict=True)
+    torch.testing.assert_close(loaded.state_dict(), encoder.state_dict())
 
 
 @pytest.mark.parametrize(('patch', 'cell'), [(16, 32), (16, 16), (8, 16), (8, 8)])
