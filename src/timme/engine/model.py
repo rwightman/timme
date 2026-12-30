@@ -5,7 +5,8 @@ and setting up model EMA (Exponential Moving Average).
 """
 
 import logging
-from typing import Any, Dict, Optional, Tuple
+from argparse import Namespace
+from typing import Any, Dict, Optional, Tuple, Union
 
 import torch
 import torch.nn as nn
@@ -42,6 +43,47 @@ def convert_sync_batchnorm(model: nn.Module) -> nn.Module:
     if HAS_SYNC_BN:
         return SyncBatchNorm.convert_sync_batchnorm(model)
     return model
+
+
+def model_input_kwargs(cfg: Union[ModelConfig, Namespace]) -> Dict[str, Any]:
+    """Resolve model overrides in the same order as timm data config, with input_size taking precedence."""
+    kwargs = dict(cfg.model_kwargs)
+    if cfg.input_size is not None:
+        kwargs['in_chans'] = cfg.input_size[0]
+        kwargs['img_size'] = tuple(cfg.input_size[-2:])
+    else:
+        if cfg.in_chans is not None:
+            kwargs['in_chans'] = cfg.in_chans
+        if cfg.img_size is not None:
+            kwargs['img_size'] = cfg.img_size
+    return kwargs
+
+
+def resolve_input_config(
+        cfg: Union[ModelConfig, Namespace],
+        model: nn.Module,
+        model_kwargs: Dict[str, Any],
+        use_test_size: bool = False,
+        verbose: bool = False,
+) -> Dict[str, Any]:
+    """Keep loader dimensions and normalization consistent with the constructed model."""
+    channels = model_kwargs.get('in_chans', 3)
+    args = dict(vars(cfg), in_chans=channels)
+    size = model_kwargs.get('img_size')
+    if size is not None:
+        args['input_size'] = (channels, size, size) if isinstance(size, int) else (channels, *size)
+    data_config = resolve_data_config(args, model=model, use_test_size=use_test_size)
+    if 'in_chans' in model_kwargs:
+        # timm can take the entire default input_size, including RGB channels, from pretrained_cfg.
+        data_config['input_size'] = (channels, *data_config['input_size'][-2:])
+    if data_config['input_size'][0] == 1:
+        for key in ('mean', 'std'):
+            values = data_config[key]
+            if len(values) > 1:
+                data_config[key] = (sum(values) / len(values),)
+    if verbose:
+        _logger.info(f'Data config: {data_config}')
+    return data_config
 
 
 def create_train_model(
@@ -84,26 +126,11 @@ def create_train_model(
         device_env = setup_device(device_cfg)
         model, data_config = create_train_model(model_cfg, device_cfg, device_env)
     """
-    # Resolve input channels
-    in_chans = 3
-    if cfg.input_size is not None:
-        in_chans = cfg.input_size[0]
-    elif cfg.in_chans is not None:
-        in_chans = cfg.in_chans
-
     if target not in ('classifier', 'encoder'):
         raise ValueError(f"Unknown model target '{target}'. Expected 'classifier' or 'encoder'.")
 
     # Build factory kwargs for pretrained loading
-    factory_kwargs = dict(cfg.model_kwargs)
-    input_size = cfg.input_size
-    if input_size is not None:
-        factory_kwargs['img_size'] = tuple(input_size[-2:])
-    elif cfg.img_size is not None:
-        factory_kwargs['img_size'] = cfg.img_size
-    elif factory_kwargs.get('img_size') is not None:
-        size = factory_kwargs['img_size']
-        input_size = (in_chans, size, size) if isinstance(size, int) else (in_chans, *size)
+    factory_kwargs = model_input_kwargs(cfg)
     if cfg.pretrained_path:
         factory_kwargs['pretrained_cfg_overlay'] = dict(file=cfg.pretrained_path)
         if target == 'classifier':
@@ -117,7 +144,6 @@ def create_train_model(
         model = create_encoder(
             cfg.model,
             pretrained=cfg.pretrained,
-            in_chans=in_chans,
             drop_path_rate=cfg.drop_path_rate,
             drop_block_rate=cfg.drop_block_rate,
             bn_momentum=cfg.bn_momentum,
@@ -130,7 +156,6 @@ def create_train_model(
         model = create_model(
             cfg.model,
             pretrained=cfg.pretrained,
-            in_chans=in_chans,
             num_classes=effective_num_classes,
             drop_rate=cfg.drop_rate,
             drop_path_rate=cfg.drop_path_rate,
@@ -166,19 +191,7 @@ def create_train_model(
         )
 
     # Resolve data config from model
-    data_config = resolve_data_config(
-        {
-            'input_size': input_size,
-            'in_chans': in_chans,
-            'img_size': cfg.img_size,
-            'crop_pct': cfg.crop_pct,
-            'mean': cfg.mean,
-            'std': cfg.std,
-            'interpolation': cfg.interpolation,
-        },
-        model=model,
-        verbose=is_primary(device_env),
-    )
+    data_config = resolve_input_config(cfg, model, factory_kwargs, verbose=is_primary(device_env))
 
     # Split BatchNorm if configured
     if device_cfg.split_bn:
