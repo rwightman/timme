@@ -8,7 +8,7 @@ import timme
 from timme.arch import ImageClassifier, ImageEncoder, clean_state_dict
 from timme.engine.config import DeviceConfig, ModelConfig
 from timme.engine.device import DeviceEnv
-from timme.engine.model import create_train_model
+from timme.engine.model import create_train_model, model_input_kwargs, resolve_input_config
 from timme.task import LeJEPATask, NEPATask
 
 
@@ -161,3 +161,11 @@ def test_ssl_encoder_matches_loader_size(kwargs: dict, size: tuple) -> None:
     assert data_config['input_size'] == size
     assert len(data_config['mean']) == len(data_config['std']) == size[0]
     assert encoder(torch.randn(1, *size)).shape[1] == 1 + size[1] * size[2] // 256
+
+
+def test_spatial_override_preserves_pretrained_channels():
+    model = torch.nn.Identity()
+    model.pretrained_cfg = dict(input_size=(1, 32, 32), mean=(0.5,), std=(0.25,))
+    cfg = ModelConfig(img_size=48)
+    data_config = resolve_input_config(cfg, model, model_input_kwargs(cfg))
+    assert data_config['input_size'] == (1, 48, 48)

@@ -360,6 +360,20 @@ def _cls_eval_dist_worker(rank, world_size, init_file, result_file):
         eval_task(logits, targets)
         metrics = eval_task.compute_metrics()
 
+        # The empty rank starts with a Python scalar even when the other rank has accumulated FP32 loss.
+        eval_task.reset()
+        logits, targets = torch.eye(2), torch.arange(2)
+        default_dtype = torch.get_default_dtype()
+        torch.set_default_dtype(torch.float64)
+        try:
+            if rank == 0:
+                eval_task(logits, targets)
+            uneven = eval_task.compute_metrics()
+            assert uneven['eval_samples'] == 2
+            assert uneven['loss'] == pytest.approx(nn.functional.cross_entropy(logits, targets))
+        finally:
+            torch.set_default_dtype(default_dtype)
+
         # Rank 1's final batch contains only the padded (correct) example.
         logits = torch.eye(3)[[0, 1, 1, 2, 2]]
         targets = torch.zeros(5, dtype=torch.long)

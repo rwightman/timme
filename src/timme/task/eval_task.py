@@ -58,6 +58,14 @@ class EvalTask(nn.Module):
         self.trainable_module = trainable_module
         self.trainable_module.eval()
         self.max_samples: Optional[int] = None
+        # A rank may have no batches. Parameterless modules can still participate in NCCL reductions.
+        param = next(trainable_module.parameters(), None)
+        if param is not None:
+            self._device = param.device
+        elif dist.is_available() and dist.is_initialized() and dist.get_backend() == 'nccl':
+            self._device = torch.device('cuda', torch.cuda.current_device())
+        else:
+            self._device = torch.device('cpu')
 
     def _valid_rows(
             self,
@@ -230,8 +238,6 @@ class ClassificationEvalTask(EvalTask):
 
     def reset(self) -> None:
         """Reset accumulated metrics."""
-        param = next(self.trainable_module.parameters(), None)
-        self._device = param.device if param is not None else torch.device('cpu')
         self._correct = {k: 0 for k in self.topk}
         self._loss_sum = 0.
         self._total = 0
@@ -297,7 +303,7 @@ class ClassificationEvalTask(EvalTask):
         device = self._device if not distributed or dist.get_backend() != 'gloo' else torch.device('cpu')
         counts = [self._total] + [int(n) for n in self._correct.values()]
         total, *correct = _reduce_counts(counts, device)
-        loss_sum = torch.as_tensor(self._loss_sum, device=device).clone()
+        loss_sum = torch.as_tensor(self._loss_sum, dtype=torch.float32, device=device).clone()
         if distributed:
             dist.all_reduce(loss_sum)
         metrics = {f'acc{k}': 100.0 * n / max(1, total) for k, n in zip(self.topk, correct)}
@@ -348,11 +354,7 @@ class MultiLabelEvalTask(EvalTask):
         from timm.task.evaluator import MultiLabelClassificationEvaluator
 
         super().__init__(trainable_module)
-        param = next(trainable_module.parameters(), None)
-        self.evaluator = MultiLabelClassificationEvaluator(
-            device=param.device if param is not None else None,
-            threshold=threshold,
-        )
+        self.evaluator = MultiLabelClassificationEvaluator(device=self._device, threshold=threshold)
 
     def reset(self) -> None:
         """Reset accumulated predictions and loss."""
@@ -529,6 +531,7 @@ class SSLEvalTask(EvalTask):
 
             # Apply pooling
             features = self._pool_features(features)
+            self._device = features.device
             features, target = self._valid_rows(features, target, self._total)
 
             # L2 normalize features for KNN
@@ -557,8 +560,6 @@ class SSLEvalTask(EvalTask):
         metrics = {'eval_samples': float(self._total)}
 
         if self._gallery_features is not None:
-            param = next(self.trainable_module.parameters(), None)
-            device = param.device if param is not None else torch.device('cpu')
             correct = 0
             if self._total:
                 features, targets = self.get_features()
@@ -568,11 +569,11 @@ class SSLEvalTask(EvalTask):
                     features,
                     targets,
                     [self.knn_k],
-                    device,
+                    self._device,
                     temperature=self.knn_temperature,
                 )
                 correct = counts[self.knn_k]
-            correct, total = _reduce_counts([correct, self._total], device)
+            correct, total = _reduce_counts([correct, self._total], self._device)
             metrics['eval_samples'] = float(total)
             metrics['knn_acc'] = 100.0 * correct / max(1, total)
         return metrics

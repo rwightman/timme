@@ -67,13 +67,22 @@ def resolve_input_config(
         verbose: bool = False,
 ) -> Dict[str, Any]:
     """Keep loader dimensions and normalization consistent with the constructed model."""
-    channels = model_kwargs.get('in_chans', 3)
-    args = dict(vars(cfg), in_chans=channels)
+    args = vars(cfg).copy()
+    channels = model_kwargs.get('in_chans')
+    if channels is not None:
+        args['in_chans'] = channels
     size = model_kwargs.get('img_size')
     if size is not None:
-        args['input_size'] = (channels, size, size) if isinstance(size, int) else (channels, *size)
+        # A spatial override alone should preserve the pretrained channel count.
+        if channels is None:
+            pcfg = getattr(model, 'pretrained_cfg', None) or {}
+            default_size = pcfg.get('test_input_size') if use_test_size else None
+            default_size = default_size or pcfg.get('input_size')
+            channels = default_size[0] if default_size else 3
+        spatial = (size, size) if isinstance(size, int) else size
+        args['input_size'] = (channels, *spatial)
     data_config = resolve_data_config(args, model=model, use_test_size=use_test_size)
-    if 'in_chans' in model_kwargs:
+    if size is None and channels is not None:
         # timm can take the entire default input_size, including RGB channels, from pretrained_cfg.
         data_config['input_size'] = (channels, *data_config['input_size'][-2:])
     if data_config['input_size'][0] == 1:
