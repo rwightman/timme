@@ -75,8 +75,11 @@ The factories' `checkpoint_path` argument also runs the upstream filter and rema
 **Native training checkpoints.** [TrainingTask](src/timme/task/task.py) saves its evaluation module
 under `state_dict`. Extra state such as LeJEPA's SIGReg step or iBOT's centers lives in `task_state`.
 EMA copies use the `_ema` suffix. Use [training resume](src/timme/engine/checkpoint.py) to restore
-the task and optimizer. For standalone k-NN, [eval_knn](src/timme/apps/eval_knn.py) extracts the
-encoder weights from a task or classifier checkpoint with `unwrap_encoder_state_dict`.
+the task and optimizer. Both evaluation apps pass `checkpoint_path` to the factory, which accepts
+PyTorch weights and safetensors. Local weights take precedence over `pretrained=True`.
+`checkpoint_use_ema=True` prefers EMA weights when available. Classifier evaluation sets
+`checkpoint_strict=True` to require a matching head. For k-NN, `create_encoder` extracts the
+encoder weights from a task or classifier checkpoint and applies the family's grid resizing rules.
 
 ## From a batch to a loss
 

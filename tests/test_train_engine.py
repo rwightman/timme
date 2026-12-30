@@ -337,7 +337,9 @@ def test_scheduled_epochs():
 def _cls_eval_dist_worker(rank, world_size, init_file, result_file):
     import torch.distributed as dist
 
-    from timme.task.eval_task import ClassificationEvalTask
+    from timm.data.distributed_sampler import OrderedDistributedSampler
+    from timme.engine import validate, validate_with_task
+    from timme.task.eval_task import ClassificationEvalTask, MultiLabelEvalTask
 
     dist.init_process_group('gloo', init_method=f'file://{init_file}', rank=rank, world_size=world_size)
     try:
@@ -357,6 +359,32 @@ def _cls_eval_dist_worker(rank, world_size, init_file, result_file):
             targets = torch.tensor([1, 1, 1, 1])
         eval_task(logits, targets)
         metrics = eval_task.compute_metrics()
+
+        # Rank 1's final batch contains only the padded (correct) example.
+        logits = torch.eye(3)[[0, 1, 1, 2, 2]]
+        targets = torch.zeros(5, dtype=torch.long)
+        env = _cpu_device_env()
+        env.distributed, env.rank, env.world_size = True, rank, world_size
+        for multi in (False, True):
+            labels = nn.functional.one_hot(targets, num_classes=3).float() if multi else targets
+            dataset = torch.utils.data.TensorDataset(logits, labels)
+            loader = torch.utils.data.DataLoader(dataset, batch_size=2, sampler=OrderedDistributedSampler(dataset))
+            if multi:
+                task = MultiLabelEvalTask(nn.Identity())
+            else:
+                task = ClassificationEvalTask(nn.Identity(), store_predictions='logits')
+            result = validate_with_task(task, loader, env, TrainConfig())
+            assert result['eval_samples'] == 5
+            if multi:
+                assert result['loss'] == pytest.approx(nn.functional.binary_cross_entropy_with_logits(logits, labels))
+            else:
+                assert result['top1'] == 20.
+                assert result['top5'] == 100.
+                assert result['loss'] == pytest.approx(nn.functional.cross_entropy(logits, labels))
+                assert len(task.get_predictions()[0]) == loader.sampler.num_valid_samples
+                legacy = validate(nn.Identity(), loader, nn.CrossEntropyLoss(), env, TrainConfig())
+                for key in ('loss', 'top1', 'top5'):
+                    assert legacy[key] == pytest.approx(result[key])
         if rank == 0:
             torch.save(metrics, result_file)
     finally:

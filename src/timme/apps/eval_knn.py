@@ -28,18 +28,18 @@ Usage:
 import argparse
 import logging
 import time
-from collections import OrderedDict
 from functools import partial
 
 import torch
 import torch.nn.functional as F
 
+from timm.data import create_dataset, create_loader
+from timm.utils import ParseKwargs, setup_default_logging
+
 import timme
-from timme.arch import clean_state_dict
-from timme.task.eval_task import FeatureEvalModel, pool_features
+from timme.engine.model import model_input_kwargs, resolve_input_config
+from timme.task.eval_task import FeatureEvalModel, knn_correct_counts, pool_features
 from timme.task.nepa import NEPAFeatureModel
-from timm.data import create_dataset, create_loader, resolve_data_config
-from timm.utils import setup_default_logging, ParseKwargs
 
 _logger = logging.getLogger('eval_knn')
 
@@ -59,7 +59,7 @@ parser.add_argument(
     default='',
     type=str,
     metavar='PATH',
-    help='path to checkpoint (default: none, use pretrained)',
+    help='path to checkpoint, or use --pretrained for registered weights',
 )
 parser.add_argument(
     '--use-ema',
@@ -328,6 +328,7 @@ def extract_features(
     amp_autocast = partial(torch.autocast, device_type=device.type, dtype=torch.float16) if amp else torch.no_grad
 
     num_batches = len(loader)
+    num_samples = 0
     start_time = time.time()
 
     with torch.no_grad():
@@ -349,13 +350,14 @@ def extract_features(
 
             all_features.append(features.cpu())
             all_labels.append(labels.cpu())
+            num_samples += len(labels)
 
             if (batch_idx + 1) % log_interval == 0 or batch_idx == num_batches - 1:
                 elapsed = time.time() - start_time
                 _logger.info(
                     f'{desc}: [{batch_idx + 1}/{num_batches}]  '
                     f'Time: {elapsed:.1f}s  '
-                    f'Rate: {(batch_idx + 1) * loader.batch_size / elapsed:.1f} img/s'
+                    f'Rate: {num_samples / elapsed:.1f} img/s'
                 )
 
     features = torch.cat(all_features, dim=0)
@@ -364,179 +366,22 @@ def extract_features(
     return features, labels
 
 
-def select_checkpoint_state_dict(checkpoint, use_ema: bool = False):
-    """Select the model (or EMA) state dict from a loaded checkpoint container."""
-    if not isinstance(checkpoint, dict):
-        return checkpoint
-    if use_ema:
-        for key in ('state_dict_ema', 'model_ema'):
-            if checkpoint.get(key) is not None:
-                _logger.info(f'Selecting {key} from checkpoint')
-                return checkpoint[key]
-        _logger.warning(
-            'EMA weights requested (--use-ema) but not found in checkpoint; falling back to regular weights'
-        )
-    for key in ('state_dict', 'model'):
-        if checkpoint.get(key) is not None:
-            return checkpoint[key]
-    return checkpoint
-
-
-def unwrap_encoder_state_dict(state_dict):
-    """Normalize task/classifier checkpoint keys for loading into a bare encoder."""
-    state_dict = clean_state_dict(OrderedDict(state_dict))
-    source_prefixes = (
-        'trainable_module.model.encoder.',
-        'model.encoder.',
-        'encoder.',
-        'trainable_module.model.',
-        'model.',
-        'trainable_module.',
-    )
-    for prefix in source_prefixes:
-        stripped = OrderedDict(
-            (k[len(prefix) :], v)
-            for k, v in state_dict.items()
-            if k.startswith(prefix)
-        )
-        if stripped:
-            state_dict = stripped
-            break
-
-    drop_prefixes = (
-        'head.',
-        'head_dist.',
-        'fc.',
-        'classifier.',
-        'projector.',
-        'pixel_decoder.',
-        'teacher.',
-        'criterion.',
-    )
-    return OrderedDict(
-        (k, v)
-        for k, v in state_dict.items()
-        if not any(k.startswith(prefix) for prefix in drop_prefixes)
-    )
-
-
-def knn_classify(
-        train_features,
-        train_labels,
-        test_features,
-        test_labels,
-        k_values,
-        num_classes,
-        temperature=0.07,
-        use_weighted=False,
-):
-    """Perform k-NN classification.
-
-    Args:
-        train_features: Feature bank [N_train, D]
-        train_labels: Labels for feature bank [N_train]
-        test_features: Query features [N_test, D]
-        test_labels: Ground truth labels [N_test]
-        k_values: List of k values to evaluate
-        num_classes: Number of classes
-        temperature: Temperature for weighted voting
-        use_weighted: Use distance-weighted voting
-
-    Returns:
-        Dictionary mapping k to accuracy
-    """
-    max_k = max(k_values)
-    num_test = test_features.shape[0]
-
-    # Move to GPU for faster computation if available
-    device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
-    train_features = train_features.to(device)
-    train_labels = train_labels.to(device)
-
-    results = {k: 0 for k in k_values}
-
-    # Process in chunks to avoid OOM
-    chunk_size = 256
-
-    for start_idx in range(0, num_test, chunk_size):
-        end_idx = min(start_idx + chunk_size, num_test)
-        chunk_features = test_features[start_idx:end_idx].to(device)
-        chunk_labels = test_labels[start_idx:end_idx].to(device)
-
-        # Compute cosine similarity (features are already L2 normalized)
-        similarity = chunk_features @ train_features.T  # [chunk, N_train]
-
-        # Get top-k neighbors
-        topk_sim, topk_idx = similarity.topk(max_k, dim=1)  # [chunk, max_k]
-        topk_labels = train_labels[topk_idx]  # [chunk, max_k]
-
-        for k in k_values:
-            k_labels = topk_labels[:, :k]  # [chunk, k]
-
-            if use_weighted:
-                # Distance-weighted voting
-                k_sim = topk_sim[:, :k]  # [chunk, k]
-                weights = (k_sim / temperature).softmax(dim=1)  # [chunk, k]
-
-                # Weighted vote
-                votes = torch.zeros(end_idx - start_idx, num_classes, device=device)
-                for i in range(k):
-                    votes.scatter_add_(1, k_labels[:, i:i + 1], weights[:, i:i + 1])
-                predictions = votes.argmax(dim=1)
-            else:
-                # Majority voting
-                predictions = k_labels.mode(dim=1)[0]
-
-            correct = (predictions == chunk_labels).sum().item()
-            results[k] += correct
-
-    # Convert to accuracy
-    for k in k_values:
-        results[k] = 100.0 * results[k] / num_test
-
-    return results
-
-
 def main():
     setup_default_logging()
     args = parser.parse_args()
 
     device = torch.device(args.device)
 
-    # Resolve encoder kwargs so fixed-grid encoders match explicit --img-size / --input-size / --in-chans
-    in_chans = args.in_chans
-    if in_chans is None and args.input_size is not None:
-        in_chans = args.input_size[0]
-    encoder_kwargs = dict(args.model_kwargs)
-    if in_chans is not None:
-        encoder_kwargs.setdefault('in_chans', in_chans)
-    input_size = tuple(args.input_size) if args.input_size is not None else None
-    if input_size is not None:
-        encoder_kwargs.setdefault('img_size', input_size[-2:])
-    elif args.img_size is not None:
-        encoder_kwargs.setdefault('img_size', args.img_size)
-    elif encoder_kwargs.get('img_size') is not None:
-        size = encoder_kwargs['img_size']
-        ch = in_chans or encoder_kwargs.get('in_chans') or 3
-        input_size = (ch, size, size) if isinstance(size, int) else (ch, *size)
-
+    encoder_kwargs = model_input_kwargs(args)
     # Create encoder
     _logger.info(f'Creating encoder: {args.model}')
     model = timme.create_encoder(
         args.model,
-        pretrained=args.pretrained and not args.checkpoint,
+        pretrained=args.pretrained,
+        checkpoint_path=args.checkpoint,
+        checkpoint_use_ema=args.use_ema,
         **encoder_kwargs,
     )
-
-    # Load checkpoint
-    if args.checkpoint:
-        _logger.info(f'Loading checkpoint: {args.checkpoint}')
-        checkpoint = torch.load(args.checkpoint, map_location='cpu', weights_only=False)
-        state_dict = select_checkpoint_state_dict(checkpoint, use_ema=args.use_ema)
-        state_dict = unwrap_encoder_state_dict(state_dict)
-
-        msg = model.load_state_dict(state_dict, strict=False)
-        _logger.info(f'Loaded checkpoint: {msg}')
 
     model = model.to(device)
     if args.channels_last:
@@ -556,68 +401,31 @@ def main():
     if args.torchcompile:
         feature_model = torch.compile(feature_model, backend=args.torchcompile, mode=args.torchcompile_mode)
 
-    # Resolve data config
-    data_args = dict(vars(args))
-    if input_size is not None:
-        data_args['input_size'] = input_size
-    if in_chans is not None:
-        data_args['in_chans'] = in_chans
-    data_config = resolve_data_config(data_args, model=model)
-    _logger.info(f'Data config: {data_config}')
+    data_config = resolve_input_config(args, model, encoder_kwargs, verbose=True)
 
-    # Create datasets
-    _logger.info(f'Creating train dataset from {args.train_split} split')
-    train_dataset = create_dataset(
-        root=args.data_dir,
-        name=args.dataset,
-        split=args.train_split,
-        download=args.dataset_download,
-        class_map=args.class_map,
-    )
+    def make_loader(split: str) -> torch.utils.data.DataLoader:
+        dataset = create_dataset(
+            root=args.data_dir,
+            name=args.dataset,
+            split=split,
+            download=args.dataset_download,
+            class_map=args.class_map,
+            input_img_mode='L' if data_config['input_size'][0] == 1 else 'RGB',
+        )
+        _logger.info(f'{split}: {len(dataset)} samples')
+        return create_loader(
+            dataset,
+            **data_config,
+            batch_size=args.batch_size,
+            use_prefetcher=args.prefetcher,
+            num_workers=args.workers,
+            pin_memory=args.pin_mem,
+            device=device,
+            persistent_workers=args.workers > 0,
+        )
 
-    _logger.info(f'Creating eval dataset from {args.split} split')
-    eval_dataset = create_dataset(
-        root=args.data_dir,
-        name=args.dataset,
-        split=args.split,
-        download=args.dataset_download,
-        class_map=args.class_map,
-    )
-
-    _logger.info(f'Train samples: {len(train_dataset)}, Eval samples: {len(eval_dataset)}')
-
-    # Create data loaders
-    train_loader = create_loader(
-        train_dataset,
-        input_size=data_config['input_size'],
-        batch_size=args.batch_size,
-        use_prefetcher=args.prefetcher,
-        interpolation=data_config['interpolation'],
-        mean=data_config['mean'],
-        std=data_config['std'],
-        num_workers=args.workers,
-        crop_pct=data_config['crop_pct'],
-        crop_mode=data_config.get('crop_mode'),
-        pin_memory=args.pin_mem,
-        device=device,
-        persistent_workers=args.workers > 0,
-    )
-
-    eval_loader = create_loader(
-        eval_dataset,
-        input_size=data_config['input_size'],
-        batch_size=args.batch_size,
-        use_prefetcher=args.prefetcher,
-        interpolation=data_config['interpolation'],
-        mean=data_config['mean'],
-        std=data_config['std'],
-        num_workers=args.workers,
-        crop_pct=data_config['crop_pct'],
-        crop_mode=data_config.get('crop_mode'),
-        pin_memory=args.pin_mem,
-        device=device,
-        persistent_workers=args.workers > 0,
-    )
+    train_loader = make_loader(args.train_split)
+    eval_loader = make_loader(args.split)
 
     # Extract features
     _logger.info('Extracting train features...')
@@ -653,26 +461,27 @@ def main():
     _logger.info(f'Number of classes: {num_classes}')
 
     # k-NN classification
+    if max(args.k) > len(train_labels):
+        _logger.warning(f'Limiting k to the gallery size of {len(train_labels)}.')
     _logger.info(f'Running k-NN classification with k={args.k}...')
-    results = knn_classify(
+    correct = knn_correct_counts(
         train_features,
         train_labels,
         eval_features,
         eval_labels,
         k_values=args.k,
         num_classes=num_classes,
-        temperature=args.temperature,
-        use_weighted=args.use_weighted,
+        device=device,
+        temperature=args.temperature if args.use_weighted else None,
     )
 
     # Report results
     _logger.info('=' * 50)
     _logger.info('k-NN Results:')
-    for k, acc in sorted(results.items()):
+    for k, count in sorted(correct.items()):
+        acc = 100.0 * count / len(eval_labels)
         _logger.info(f'  k={k:3d}: {acc:.2f}%')
     _logger.info('=' * 50)
-
-    return results
 
 
 if __name__ == '__main__':
