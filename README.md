@@ -81,6 +81,11 @@ keep their original attention layers unless you specify a backend or
 `attn_layer='flex'`. Use `attn_layer='legacy'` to keep the original layers.
 On timm 1.0.32, `'auto'`, `'eager'` and `'sdpa'` use the original layers.
 
+ViT, DeiT, EVA, NaFlexViT and Qwen3 support `attn_gated=True` at construction.
+This adds a learned elementwise sigmoid gate before each self-attention output
+projection. The gate is independent of SwiGLU. It defaults to off. Use the
+same setting when loading a checkpoint. See the [gated EVA-B/16 NEPA recipe](configs/ssl/nepa_eva_base_patch16.yaml).
+
 On current timm main, an explicit backend selects AttentionFlex for Qwen3 and
 DeepSeek. Gemma4 keeps its own attention layer. All three towers use SDPA for
 dense inputs with `'flex'` and reject packed `'varlen'` attention.

@@ -1,0 +1,59 @@
+# Gated EVA-B/16, global batch 256 on two GPUs. Two warmup epochs plus 70 cosine epochs.
+device:
+  amp: true
+  amp_dtype: bfloat16
+model:
+  model: vit_base_patch16_dinov3_qkvb
+  img_size: 224
+  mean: [0.5, 0.5, 0.5]
+  std: [0.5, 0.5, 0.5]
+  crop_pct: 0.9
+  model_kwargs:
+    num_reg_tokens: 0
+    qk_norm: true
+    attn_gated: true
+    swiglu_mlp: true
+    mlp_ratio: 2.6666666666666665
+    rope_rescale_coords: 2.0
+    attn_backend: sdpa
+  torchcompile: inductor
+  torchcompile_strategy: blocks
+loader:
+  batch_size: 128
+  workers: 12
+  pin_mem: true
+  validation_batch_size: 256
+  prefetcher: false
+augment:
+  train_interpolation: bilinear
+  color_jitter: 0.0
+  grayscale_prob: 0.0
+  scale: [0.08, 1.0]
+  hflip: 0.5
+ssl:
+  ssl_method: nepa
+  nepa_eval_pool: avg
+  nepa_eval_layer: 3
+  nepa_eval_norm: next
+  ssl_eval_metric: knn
+  knn_k: 20
+  knn_temperature: 0.07
+  ssl_eval_interval: 3
+optimizer:
+  opt: adamw
+  lr: 0.0003
+  weight_decay: 0.05
+  opt_betas: [0.9, 0.95]
+  opt_kwargs:
+    fused: true
+  clip_grad: 1.0
+scheduler:
+  sched: cosine
+  epochs: 70
+  warmup_epochs: 2
+  min_lr: 0.000003
+misc:
+  checkpoint_hist: 6
+  save_epochs: [18, 36, 54, 72]
+  log_interval: 50
+  seed: 42

@@ -17,6 +17,10 @@ torchrun --standalone --nproc-per-node=2 -m timme.apps.train_ssl \
     --misc.experiment nepa-l14
 
 torchrun --standalone --nproc-per-node=2 -m timme.apps.train_ssl \
+    -c configs/ssl/nepa_eva_base_patch16.yaml --data.path "$DATA" \
+    --misc.experiment nepa-eva-b16
+
+torchrun --standalone --nproc-per-node=2 -m timme.apps.train_ssl \
     -c configs/ssl/mae_vit_large_patch16.yaml --data.path "$DATA" \
     --misc.experiment mae-l16
 
@@ -116,6 +120,11 @@ launcher scales that rate linearly with global batch and uses 4,096 images per
 update. Revisit the rate when changing batch size. This recipe enables EMA and
 uses causal mean-pooled patch features for kNN. Pass `--causal` when evaluating
 the same encoder separately with `timme-eval-knn`.
+
+The [gated EVA-B/16 recipe](nepa_eva_base_patch16.yaml) runs for 72 epochs with per-block
+compilation. It combines gated self-attention (`attn_gated: true`) with a 2,048-wide SwiGLU
+MLP, QK normalization, LayerScale and 2D RoPE. It evaluates live weights every three epochs
+using weighted 20-NN. Use the same `model_kwargs` for standalone checkpoint evaluation.
 
 The last block predicts patch embeddings. Earlier blocks can be more useful for frozen k-NN.
 To monitor an intermediate representation, set `ssl.nepa_eval_layer` to a zero-based block
