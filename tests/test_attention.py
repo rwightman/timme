@@ -1,5 +1,7 @@
 """Attention backend selection on split encoders and classifiers."""
 
+from typing import Optional
+
 import pytest
 import torch
 
@@ -43,6 +45,36 @@ def test_encoder_attention_matches_timm(name: str, size: int, backend: str) -> N
     encoder.set_attn_backend('eager' if backend == 'sdpa' else 'sdpa')
     assert all(block.attn.fused_attn == (backend == 'eager') for block in encoder.blocks)
     torch.testing.assert_close(encoder(x, **args), ref.forward_features(x, **args), atol=1e-5, rtol=1e-4)
+
+
+@pytest.mark.parametrize('name,size,kwargs', [
+    (_VIT, 64, {}),
+    ('deit_tiny_distilled_patch16_224', 64, {}),
+    (_EVA, 56, {}),
+    (_EVA, 56, dict(use_post_norm=True)),
+    (_NAFLEX, 64, {}),
+    ('qwen3_vit_88m', 64, dict(pos_embed_grid_size=4, output_pool='')),
+])
+@pytest.mark.parametrize('backend', [None, 'sdpa'])
+def test_gated_attention(name: str, size: int, kwargs: dict, backend: Optional[str]) -> None:
+    kwargs = dict(_SMALL, img_size=size, attn_backend=backend, **kwargs)
+    encoder = timme.create_encoder(name, attn_gated=True, **kwargs)
+    assert type(encoder.cfg).from_json(encoder.cfg.to_json()) == encoder.cfg
+    x = torch.randn(2, 3, size, size)
+    output = encoder(x)
+    output.backward(torch.randn_like(output))
+    for block in encoder.blocks:
+        grad = block.attn.gate.weight.grad
+        assert grad is not None and grad.isfinite().all() and grad.abs().sum() > 0
+
+    with torch.no_grad():
+        encoder.set_attn_backend('eager')
+        torch.testing.assert_close(encoder(x), output, atol=2e-5, rtol=1e-4)
+
+
+def test_vit_rejects_gated_diff_attention() -> None:
+    with pytest.raises(ValueError, match='attn_gated'):
+        timme.create_encoder(_VIT, **_SMALL, attn_layer='diff', attn_gated=True)
 
 
 @pytest.mark.parametrize('name', [_VIT, _EVA, _NAFLEX])

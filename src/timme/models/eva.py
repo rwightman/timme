@@ -86,6 +86,7 @@ class EvaCfg(ConfigMixin):
     qkv_bias: bool = True
     qkv_fused: bool = True
     qk_norm: bool = False
+    attn_gated: bool = False
     swiglu_mlp: bool = False
     swiglu_align_to: int = 0
     scale_mlp: bool = False
@@ -329,6 +330,7 @@ class Eva(AttentionEncoder):
                 scale_mlp=cfg.scale_mlp,
                 scale_attn_inner=cfg.scale_attn_inner,
                 attn_type=cfg.attn_type,
+                gated_attn=cfg.attn_gated,
                 rotate_half=rope_rotate_half,
                 num_prefix_tokens=self.num_prefix_tokens,
                 proj_drop=cfg.proj_drop_rate,

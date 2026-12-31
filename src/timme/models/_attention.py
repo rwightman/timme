@@ -1,7 +1,8 @@
 """Attention selection and intermediate features shared by transformer encoders."""
 
+from functools import partial
 from inspect import signature
-from typing import Callable, Dict, List, Optional, Type, Union
+from typing import Any, Callable, Dict, List, Optional, Type, Union
 
 import torch
 
@@ -11,6 +12,13 @@ from timm.models._features import feature_take_indices
 from ..arch import ImageEncoder
 
 HAS_ATTENTION_FLEX = hasattr(layers, 'AttentionFlex')
+
+
+class _GatedAttention(layers.Attention):
+    """timm 1.0.32's ViT block requires an attention class for its issubclass check."""
+
+    def __init__(self, *args: Any, **kwargs: Any) -> None:
+        super().__init__(*args, gated=True, **kwargs)
 
 
 def resolve_backend(backend: Optional[str], *, naflex: bool = False) -> str:
@@ -39,6 +47,7 @@ def resolve_attention(
         layer: Optional[Union[str, Callable]],
         backend: Optional[str],
         attn_type: str = 'standard',
+        gated: bool = False,
 ) -> Optional[Union[str, Callable]]:
     """Resolve ViT and EVA attention once per encoder, preserving old serialized ViT configs."""
     if layer == 'Attention':
@@ -46,13 +55,22 @@ def resolve_attention(
     if backend is not None:
         backend = resolve_backend(backend)
     if HAS_ATTENTION_FLEX:
-        return layers.get_self_attn(attn_type, attn_layer=layer, attn_backend=backend)
-    # timm 1.0.32 has no layer override for EvaBlock.
-    if layer in (None, 'attn', 'legacy', 'standard'):
-        return layers.Attention if attn_type == 'standard' else None
-    if attn_type == 'standard' and (callable(layer) or layer == 'diff'):
-        return layer
-    raise ValueError(f"attn_layer={layer!r} requires timm with AttentionFlex support.")
+        attn = layers.get_self_attn(attn_type, attn_layer=layer, attn_backend=backend)
+    elif layer in (None, 'attn', 'legacy', 'standard'):
+        # timm 1.0.32 has no layer override for EvaBlock.
+        attn = layers.Attention if attn_type == 'standard' else None
+    elif attn_type == 'standard' and (callable(layer) or layer == 'diff'):
+        attn = layer
+    else:
+        raise ValueError(f"attn_layer={layer!r} requires timm with AttentionFlex support.")
+
+    if not gated:
+        return attn
+    if not HAS_ATTENTION_FLEX and attn is layers.Attention:
+        return _GatedAttention
+    if not HAS_ATTENTION_FLEX or 'gated' not in signature(attn).parameters:
+        raise ValueError(f'attn_gated is unsupported for attn_layer={layer!r}.')
+    return partial(attn, gated=True)
 
 
 class AttentionEncoder(ImageEncoder):
