@@ -86,6 +86,7 @@ class VisionTransformerCfg(ConfigMixin):
     # Attention
     qkv_bias: bool = True
     qk_norm: bool = False
+    attn_gated: bool = False
     scale_attn_norm: bool = False
     scale_mlp_norm: bool = False
     proj_bias: bool = True
@@ -206,7 +207,7 @@ class VisionTransformer(AttentionEncoder):
         act_layer = get_act_layer(cfg.act_layer) or nn.GELU
         block_fn = _resolve_layer(cfg.block_fn, Block)
         mlp_layer = _resolve_layer(cfg.mlp_layer, Mlp)
-        attn_layer_cls = resolve_attention(cfg.attn_layer, cfg.attn_backend)
+        attn_layer_cls = resolve_attention(cfg.attn_layer, cfg.attn_backend, gated=cfg.attn_gated)
         embed_layer = _resolve_layer(cfg.embed_layer, PatchEmbed)
 
         self.cfg = cfg

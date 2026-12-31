@@ -81,6 +81,7 @@ class Qwen3VitCfg(ConfigMixin):
     num_heads: int = 16
     mlp_ratio: float = 4304 / 1152
     pos_embed_grid_size: int = 48
+    attn_gated: bool = False
     rope_temperature: float = 10000.0
     norm_eps: float = 1e-6
 
@@ -198,6 +199,7 @@ class Qwen3Vit(AttentionEncoder):
                 mlp_ratio=cfg.mlp_ratio,
                 num_prefix_tokens=0,
                 attn_type='rope',
+                gated_attn=cfg.attn_gated,
                 rotate_half=True,
                 proj_drop=cfg.proj_drop_rate,
                 attn_drop=cfg.attn_drop_rate,
